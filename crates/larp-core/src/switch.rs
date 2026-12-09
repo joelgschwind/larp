@@ -20,20 +20,32 @@ pub fn on(name: &str) -> bool {
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
-    match said(value) {
-        Said::Unset | Said::Off => false,
-        Said::On => true,
-        Said::Unknown(value) => {
-            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
-            true
-        }
+    let Some(raw) = value else {
+        return false;
+    };
+    switch_word(raw.to_string_lossy().trim()).unwrap_or_else(|| {
+        tracing::warn!("{name}: {raw:?} is not a switch word, read as on; use 1 or 0");
+        true
+    })
+}
+
+/// What a switch word says, `None` for any other word.
+fn switch_word(word: &str) -> Option<bool> {
+    let is = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+    if is(&["1", "on", "true", "yes"]) {
+        Some(true)
+    } else if is(&["", "0", "off", "false", "no"]) {
+        Some(false)
+    } else {
+        None
     }
 }
 
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
-/// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
-/// a caller that needs a fixed answer caches it.
+/// any other value (the caller decides what `None` means). Each call reads
+/// the variable again and warns again, so a caller that needs a fixed answer
+/// caches it.
 pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
     word_in(name, std::env::var_os(name).as_deref(), words)
 }
@@ -55,80 +67,37 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     found
 }
 
-/// What a switch's raw value says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Said<'a> {
-    Unset,
-    Off,
-    On,
-    Unknown(&'a OsStr),
-}
-
-/// Classify a switch's raw value (see the module docs).
-fn said(value: Option<&OsStr>) -> Said<'_> {
-    let Some(value) = value else {
-        return Said::Unset;
-    };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Said::On,
-        "" | "0" | "off" | "false" | "no" => Said::Off,
-        _ => Said::Unknown(value),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{switch_word, value_on, word_in};
     use std::ffi::OsStr;
 
-    fn said_str(value: &str) -> Said<'_> {
-        said(Some(OsStr::new(value)))
+    fn on(value: &str) -> bool {
+        value_on("LARP_TEST", Some(OsStr::new(value)))
     }
 
     #[test]
-    fn unset_is_unset() {
-        assert_eq!(said(None), Said::Unset);
-    }
-
-    #[test]
-    fn off_words() {
-        for value in [
-            "0", "", "off", "OFF", "false", "No", " 0", "0 ", "0\r", " off ",
-        ] {
-            assert_eq!(
-                said_str(value),
-                Said::Off,
-                "{value:?} should be an off word"
-            );
+    fn unset_and_off_words_are_off() {
+        assert!(!value_on("LARP_TEST", None), "unset");
+        for value in ["0", "", "off", "OFF", "false", "No", " 0", "0 ", "0\r", " off "] {
+            assert!(!on(value), "{value:?} should be an off word");
         }
     }
 
     #[test]
-    fn on_words() {
+    fn on_words_are_on() {
         for value in ["1", "on", "yes", "TRUE", " 1 "] {
-            assert_eq!(said_str(value), Said::On, "{value:?} should be an on word");
+            assert!(on(value), "{value:?} should be on");
+            assert_eq!(switch_word(value.trim()), Some(true), "{value:?} should be an on word");
         }
     }
 
     #[test]
-    fn other_values_are_unknown() {
+    fn any_other_value_is_no_switch_word_and_reads_as_on() {
         for value in ["2", "00", "offline", "disabled", "\"0\""] {
-            assert_eq!(
-                said_str(value),
-                Said::Unknown(OsStr::new(value)),
-                "{value:?} should not be a switch word"
-            );
+            assert_eq!(switch_word(value), None, "{value:?} should not be a switch word");
+            assert!(on(value), "{value:?} should read as on");
         }
-    }
-
-    #[test]
-    fn on_reads_unset_and_off_words_as_off_and_anything_else_as_on() {
-        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new));
-        assert!(!on(None), "unset");
-        assert!(!on(Some("0")), "\"0\", the documented off");
-        assert!(!on(Some("")), "empty");
-        assert!(on(Some("1")), "\"1\"");
-        assert!(on(Some("garbage")), "an unknown word reads as on");
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

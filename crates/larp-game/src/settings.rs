@@ -58,7 +58,7 @@ pub enum Target {
     /// 1 on.
     FirstPerson,
     /// Display language for the layer's menu, overlay and advisor
-    /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
+    /// (`larp_core::i18n`): index into `larp_hle::settings`' `LANG_TAGS`, or `None` for auto.
     Language,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are

@@ -3306,7 +3306,6 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
         ))
     });
     let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
-    larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
     println!("{line}");
 }
 
@@ -15167,10 +15166,7 @@ impl Meter {
                 busy = busy_text(busy),
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                let line = card_memory_line(groups);
-                // Kept for the summary a crashed run ends with.
-                larp_core::runinfo::set("card memory", line.trim_start());
-                tracing::info!("{line}");
+                tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
             crate::cardzones::report();

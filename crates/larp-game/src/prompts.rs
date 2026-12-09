@@ -222,24 +222,11 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             DIGITS.get(at..=at)?
         }
         b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
-            let at = usize::from(letter.wrapping_sub(b'A'));
+            let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
         }
         _ => return None,
     })
-}
-
-/// The letter the player's keyboard prints where the US layout has each of A to Z, for
-/// the letters read by their place (`larp_core::pad::LETTER_POSITIONS`): on AZERTY the
-/// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
-static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
-
-/// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
-/// Called before the hook is placed; `false` when given already.
-pub fn use_printed_letters(printed: [u8; 26]) -> bool {
-    PRINTED.set(printed).is_ok()
 }
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),

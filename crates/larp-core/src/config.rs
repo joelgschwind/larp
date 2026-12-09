@@ -1,13 +1,15 @@
 //! Where the user's files live: each from its environment variable, else
 //! the default.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::policy::ensure_outside_repo;
 
+/// The user's folders, as absolute paths: the title may change the process's
+/// current folder.
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     /// The user's dump of the title (`LARP_GAME_DIR`).
@@ -24,27 +26,30 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let asked = |name: &str| {
+            let dir = var(name).as_deref().and_then(env_path_value);
+            dir.map(|dir| std::path::absolute(&dir).with_context(|| format!("resolving {name}"))).transpose()
+        };
+        Ok(Config {
+            game_dir: asked("LARP_GAME_DIR")?,
+            cache_dir: asked("LARP_CACHE_DIR")?.map_or_else(|| default_cache_dir(&var), Ok)?,
+            data_dir: asked("LARP_DATA_DIR")?.map_or_else(|| default_data_dir(&var), Ok)?,
+        })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
-        subdir(&self.cache_dir, sub)
+        cache_dir_at(&self.cache_dir.join(sub))
     }
 
     /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
-        subdir(&self.data_dir, sub)
+        cache_dir_at(&self.data_dir.join(sub))
     }
-}
-
-fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
-    let dir = root.join(sub);
-    ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
 }
 
 /// What asked for a pipelines folder other than `<cache>/pipelines`.
@@ -61,11 +66,8 @@ pub enum PipelinesFrom {
 /// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
 /// for none: `<cache>/pipelines` is then the folder.
 pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
-    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
-    // a value that is no Unicode is taken as it is.
-    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
-    if let Some(dir) = env.filter(|v| !v.is_empty()) {
-        return Some((PathBuf::from(dir), PipelinesFrom::Env));
+    if let Some(dir) = env.and_then(env_path_value) {
+        return Some((dir, PipelinesFrom::Env));
     }
     let dir = setting
         .map(unquoted)
@@ -77,7 +79,7 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
-/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
+/// The path variable `name` as [`Config::load`] reads it:
 /// `None` when unset, or empty once its spaces and quotes are gone.
 pub fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).and_then(|v| env_path_value(&v))
@@ -92,8 +94,7 @@ fn env_path_value(v: &OsStr) -> Option<PathBuf> {
 }
 
 /// Returns `dir` as an absolute path, creating it, after checking that it is
-/// outside the source tree: a cache folder kept elsewhere than under the
-/// cache's root.
+/// outside the source tree: for a folder game-derived data goes into.
 pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
     ensure_outside_repo(&dir)?;
@@ -101,14 +102,33 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+fn default_cache_dir(var: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    Ok(user_dir(var, "XDG_CACHE_HOME", ".cache")?.join("cache"))
+}
+
+/// Saves are no cache: off Windows they have a folder of their own. They used
+/// to lie beside the cache there, and are still used where they are found so.
+fn default_data_dir(var: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    let dir = user_dir(var, "XDG_DATA_HOME", ".local/share")?.join("data");
+    if !dir.exists()
+        && let Ok(earlier) = user_dir(var, "XDG_CACHE_HOME", ".cache").map(|d| d.join("data"))
+        && earlier.is_dir()
+    {
+        return Ok(earlier);
+    }
+    Ok(dir)
+}
+
+/// The `larp` folder under `%LOCALAPPDATA%`, else under the XDG base folder
+/// `xdg` names, else under its default `in_home`. An empty or relative value
+/// is as unset, as XDG asks: it would name a folder in the current one.
+fn user_dir(var: &impl Fn(&str) -> Option<OsString>, xdg: &str, in_home: &str) -> Result<PathBuf> {
+    let base = |name: &str| var(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let dir = base("LOCALAPPDATA")
+        .or_else(|| base(xdg))
+        .or_else(|| base("HOME").map(|home| home.join(in_home)))
         .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
-    Ok(base.join("larp").join(name))
+    Ok(dir.join("larp"))
 }
 
 #[cfg(test)]
@@ -239,5 +259,69 @@ mod tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    /// A configuration from these variables alone.
+    fn load(vars: &[(&str, &Path)]) -> Result<Config> {
+        Config::from_vars(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()))
+    }
+
+    #[test]
+    fn local_app_data_holds_both_folders() {
+        let root = scratch("local");
+        let config = load(&[("LOCALAPPDATA", &root), ("XDG_DATA_HOME", &root.join("x")), ("HOME", &root.join("h"))])
+            .expect("a user folder");
+        assert_eq!(config.game_dir, None);
+        assert_eq!(config.cache_dir, root.join("larp").join("cache"));
+        assert_eq!(config.data_dir, root.join("larp").join("data"));
+    }
+
+    #[test]
+    fn without_it_saves_are_not_under_the_cache_folder() {
+        let root = scratch("xdg");
+        let home = load(&[("HOME", &root)]).expect("a user folder");
+        assert_eq!(home.cache_dir, root.join(".cache").join("larp").join("cache"));
+        assert_eq!(home.data_dir, root.join(".local/share").join("larp").join("data"));
+        let (cache, data) = (root.join("c"), root.join("d"));
+        let xdg = load(&[("HOME", &root), ("XDG_CACHE_HOME", &cache), ("XDG_DATA_HOME", &data)]).expect("a user folder");
+        assert_eq!(xdg.cache_dir, cache.join("larp").join("cache"));
+        assert_eq!(xdg.data_dir, data.join("larp").join("data"));
+    }
+
+    #[test]
+    fn saves_made_beside_the_cache_are_still_found_until_the_new_folder_exists() {
+        let root = scratch("earlier");
+        let earlier = root.join(".cache").join("larp").join("data");
+        std::fs::create_dir_all(&earlier).expect("the earlier folder");
+        assert_eq!(load(&[("HOME", &root)]).expect("a user folder").data_dir, earlier);
+        let now = root.join(".local/share").join("larp").join("data");
+        std::fs::create_dir_all(&now).expect("the new folder");
+        assert_eq!(load(&[("HOME", &root)]).expect("a user folder").data_dir, now);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_or_relative_user_folder_is_as_unset() {
+        let root = scratch("relative");
+        for bad in ["", "relative"] {
+            let bad = Path::new(bad);
+            let config = load(&[("LOCALAPPDATA", bad), ("XDG_CACHE_HOME", bad), ("HOME", &root)]).expect("HOME is left");
+            assert_eq!(config.cache_dir, root.join(".cache").join("larp").join("cache"));
+            assert!(load(&[("LOCALAPPDATA", bad), ("HOME", bad)]).is_err());
+        }
+    }
+
+    #[test]
+    fn folders_asked_for_are_absolute_and_need_no_user_folder() {
+        let config = load(&[
+            ("LARP_GAME_DIR", Path::new("game")),
+            ("LARP_CACHE_DIR", Path::new("\"my cache\" ")),
+            ("LARP_DATA_DIR", Path::new("data")),
+        ])
+        .expect("no default is needed");
+        let here = std::env::current_dir().expect("a current folder");
+        assert_eq!(config.game_dir, Some(here.join("game")));
+        assert_eq!(config.cache_dir, here.join("my cache"));
+        assert_eq!(config.data_dir, here.join("data"));
     }
 }

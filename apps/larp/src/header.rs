@@ -156,15 +156,13 @@ fn lines(build: &str, commit: &str, exe: Option<(u64, [u8; 32])>, system: &Syste
     ]
 }
 
-/// Says the header, and keeps the build's line for the summary of a run
-/// that crashes. `options` are `larp run`'s own, in words.
+/// Says the header. `options` are `larp run`'s own, in words.
 pub fn print(options: &str) {
     let exe = std::env::current_exe().ok();
     let env: Vec<(String, String)> = std::env::vars_os()
         .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
         .collect();
     let system = system();
-    larp_core::runinfo::set("larp", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
     for line in lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env) {
         println!("{line}");
     }

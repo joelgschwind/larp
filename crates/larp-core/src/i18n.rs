@@ -1,6 +1,10 @@
-//! In-process display language. Protocol text and saved option values are kept in English.
+//! The display language and its messages. Protocol text and saved option
+//! values stay English.
+//!
+//! The catalogs are `locales/*.json`, made into static tables by `build.rs`:
+//! every language has its texts in the order of the one sorted list of keys,
+//! so a lookup is one search whatever the language, and allocates nothing.
 
-use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,84 +14,77 @@ struct Catalog {
     tag: &'static str,
     name: &'static str,
     aliases: &'static [&'static str],
-    messages: &'static [(&'static str, &'static str)],
-}
-
-impl Catalog {
-    fn message(&self, key: &str) -> Option<&'static str> {
-        let index = self.messages.binary_search_by_key(&key, |&(key, _)| key).ok()?;
-        Some(self.messages[index].1)
-    }
+    /// The texts of [`KEYS`], in its order; the English one where the
+    /// language has none.
+    messages: &'static [&'static str; MESSAGES],
 }
 
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
-const UNSET: usize = usize::MAX;
-static SELECTED: AtomicUsize = AtomicUsize::new(UNSET);
+/// The language in use, an index of [`CATALOGS`]. Only the index is shared
+/// (the tables are static), so it needs no ordering.
+static SELECTED: AtomicUsize = AtomicUsize::new(ENGLISH);
 
+/// The catalog for a language tag: its own, or that of the tag with its last
+/// subtags left out (`de-AT` is `de`). Takes POSIX locale names too
+/// (`pt_BR.UTF-8`).
 fn find_index(tag: &str) -> Option<usize> {
-    let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
-    let tag = if tag.contains('_') { Cow::Owned(tag.replace('_', "-")) } else { Cow::Borrowed(tag) };
-    let mut candidate = tag.as_ref();
+    let tag = tag.trim().split(['.', '@']).next().unwrap_or_default().replace('_', "-");
+    let mut candidate = tag.as_str();
     loop {
-        if let Some(index) = CATALOGS
-            .iter()
-            .position(|locale| {
-                locale.tag.eq_ignore_ascii_case(candidate)
-                    || locale.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(candidate))
-            })
-        {
-            return Some(index);
+        let found = CATALOGS.iter().position(|locale| {
+            std::iter::once(&locale.tag)
+                .chain(locale.aliases)
+                .any(|name| name.eq_ignore_ascii_case(candidate))
+        });
+        if found.is_some() {
+            return found;
         }
         (candidate, _) = candidate.rsplit_once('-')?;
     }
 }
 
-pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
-    CATALOGS.iter().map(|locale| (locale.tag, locale.name))
-}
-
 pub fn language_tag(tag: &str) -> Option<&'static str> {
-    find_index(tag).map(|idx| CATALOGS[idx].tag)
+    find_index(tag).map(|index| CATALOGS[index].tag)
 }
 
 pub fn language_name(tag: &str) -> Option<&'static str> {
-    find_index(tag).map(|idx| CATALOGS[idx].name)
+    find_index(tag).map(|index| CATALOGS[index].name)
 }
 
-fn select_index<T: AsRef<str>>(
-    explicit: Option<&str>,
-    env: Option<&str>,
-    system: impl IntoIterator<Item = T>,
-) -> usize {
-    fn non_empty(s: Option<&str>) -> Option<&str> {
-        s.map(str::trim).filter(|tag| !tag.is_empty())
-    }
-    let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
-        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find_index(tag),
-        _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
-    };
-    idx.unwrap_or(ENGLISH)
-}
-
-pub fn initialize(explicit: Option<&str>) {
-    let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-    let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
-    let system = std::iter::once_with(system_languages).flatten();
-    let idx = select_index(specified, env.as_deref(), system);
-    SELECTED.store(idx, Ordering::Release);
-}
-
-/// Switches the active language at runtime (for example from the F10 settings menu).
-/// Passing `None`, `"auto"`, or `"system"` falls back to the OS language.
-pub fn set_language(tag: Option<&str>) {
-    let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
-            find_index(t).unwrap_or(ENGLISH)
+/// The catalog for what was asked for. Nothing, an empty value, `auto` and
+/// `system` ask for the first of the system's languages there is a catalog
+/// for; a language there is none for is English, with a warning.
+fn select_index(asked: Option<&str>, system: impl FnOnce() -> Vec<String>) -> usize {
+    let asked = asked.map(str::trim).filter(|tag| {
+        !tag.is_empty() && !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system")
+    });
+    let found = match asked {
+        Some(tag) => {
+            let found = find_index(tag);
+            if found.is_none() {
+                tracing::warn!("language: there is no {tag:?}, English is used");
+            }
+            found
         }
-        _ => system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH),
+        None => system().iter().find_map(|tag| find_index(tag)),
     };
-    SELECTED.store(idx, Ordering::Release);
+    found.unwrap_or(ENGLISH)
+}
+
+/// Picks the language at the start: `explicit` (the command line's), else
+/// `LARP_LANGUAGE`, else the system's.
+pub fn initialize(explicit: Option<&str>) {
+    match explicit.filter(|tag| !tag.trim().is_empty()) {
+        Some(tag) => set_language(Some(tag)),
+        None => set_language(std::env::var(LANGUAGE).ok().as_deref()),
+    }
+}
+
+/// Switches the language while running (the settings menu); `None` and
+/// `auto` are the system's.
+pub fn set_language(tag: Option<&str>) {
+    SELECTED.store(select_index(tag, system_languages), Ordering::Relaxed);
 }
 
 #[cfg(windows)]
@@ -125,30 +122,25 @@ fn system_languages() -> Vec<String> {
 }
 
 fn current_catalog() -> &'static Catalog {
-    let idx = SELECTED.load(Ordering::Acquire);
-    if idx < CATALOGS.len() {
-        &CATALOGS[idx]
-    } else {
-        &CATALOGS[ENGLISH]
-    }
+    &CATALOGS[SELECTED.load(Ordering::Relaxed)]
 }
 
 pub fn language() -> &'static str {
     current_catalog().tag
 }
 
+/// The message `key` names, `None` if there is no such key.
 pub fn lookup(key: &str) -> Option<&'static str> {
-    lookup_in(current_catalog(), key)
+    let index = KEYS.binary_search_by(|&k| k.cmp(key)).ok()?;
+    Some(current_catalog().messages[index])
 }
 
+/// The message `key` names, or `key` itself if there is no such key.
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
 
-fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
-    selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
-}
-
+/// `message` with each `{n}` replaced by argument `n`; any other brace stays.
 fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
     use std::fmt::Write;
 
@@ -159,7 +151,7 @@ fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
             && let Ok(index) = index.parse::<usize>()
             && let Some(value) = args.get(index)
         {
-            write!(out, "{value}").unwrap();
+            let _ = write!(out, "{value}");
             message = after;
         } else {
             out.push('{');
@@ -170,6 +162,7 @@ fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
     out
 }
 
+/// [`text`], with each `{n}` in it replaced by argument `n`.
 pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
@@ -178,6 +171,10 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
 /// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
 pub fn char_width(c: char) -> usize {
     let cp = c as u32;
+    // Nearly all text: below every double-width range.
+    if cp < 0x1100 {
+        return 1;
+    }
     if matches!(
         cp,
         0x1100..=0x115F
@@ -232,18 +229,18 @@ mod tests {
     }
 
     #[test]
-    fn explicit_overrides_environment_and_system_while_auto_uses_system() {
-        let tag = |idx: usize| CATALOGS[idx].tag;
-
-        assert_eq!(tag(select_index(Some("en"), Some("zh-CN"), ["zh-CN"])), "en");
-        assert_eq!(tag(select_index(Some("   "), Some("zh-CN"), ["en"])), "zh-CN");
-        assert_eq!(
-            tag(select_index(Some("auto"), Some("en"), ["xx_YY.UTF-8", "zh_CN.UTF-8"])),
-            "zh-CN"
-        );
-        assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "de");
-        // An unknown explicit tag falls back to English rather than picking a different language.
-        assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
+    fn a_named_language_is_taken_and_auto_or_nothing_is_the_systems() {
+        let select = |asked, system: &[&str]| {
+            CATALOGS[select_index(asked, || system.iter().map(|&s| s.to_owned()).collect())].tag
+        };
+        for asked in [None, Some(""), Some("   "), Some("auto"), Some("SYSTEM")] {
+            assert_eq!(select(asked, &["xx_YY.UTF-8", "zh_CN.UTF-8", "de"]), "zh-CN", "{asked:?}");
+            assert_eq!(select(asked, &[]), "en", "{asked:?}");
+        }
+        // An unknown language is English, not the system's.
+        assert_eq!(select(Some("xx-YY"), &["zh-CN"]), "en");
+        // The system is not asked when a language is named.
+        assert_eq!(CATALOGS[select_index(Some("de"), || unreachable!())].tag, "de");
     }
 
     #[test]
@@ -280,45 +277,39 @@ mod tests {
         set
     }
 
+    /// The one test that changes the language of the process.
     #[test]
-    fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
-        let english = &CATALOGS[ENGLISH];
+    fn a_lookup_follows_the_language_and_an_unknown_key_is_itself() {
+        for catalog in &CATALOGS {
+            set_language(Some(catalog.tag));
+            assert_eq!(language(), catalog.tag);
+            for (key, message) in KEYS.iter().zip(catalog.messages) {
+                assert_eq!(lookup(key), Some(*message), "{}: {key}", catalog.tag);
+            }
+        }
+        for unknown in ["", "menu", "menu.no_such_key", "zzz.zzz"] {
+            assert_eq!(lookup(unknown), None);
+            assert_eq!(text(unknown), unknown);
+        }
+        set_language(Some("en"));
+    }
+
+    #[test]
+    fn every_language_is_complete_and_keeps_english_placeholders() {
         assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
-        let mut seen_names = Vec::<&str>::new();
-        for locale in CATALOGS {
-            for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {
-                assert!(
-                    !seen_names.iter().any(|prev| prev.eq_ignore_ascii_case(id)),
-                    "duplicate locale tag or alias {id:?}"
-                );
-                seen_names.push(id);
+        assert!(UNTRANSLATED.is_empty(), "messages without a translation: {UNTRANSLATED:?}");
+        assert!(KEYS.is_sorted(), "a lookup searches them by halves");
+        let mut seen = BTreeSet::new();
+        for catalog in &CATALOGS {
+            for id in std::iter::once(&catalog.tag).chain(catalog.aliases) {
+                assert!(seen.insert(id.to_ascii_lowercase()), "duplicate locale tag or alias {id:?}");
             }
-            for pair in locale.messages.windows(2) {
-                assert!(
-                    pair[0].0 < pair[1].0,
-                    "{}: unsorted keys {:?} >= {:?}",
-                    locale.tag,
-                    pair[0].0,
-                    pair[1].0
-                );
-            }
-            assert_eq!(
-                locale.messages.len(),
-                english.messages.len(),
-                "{}: must translate every English key (got {} of {})",
-                locale.tag,
-                locale.messages.len(),
-                english.messages.len()
-            );
-            for &(key, translated) in locale.messages {
-                let base = english
-                    .message(key)
-                    .unwrap_or_else(|| panic!("{}: key {key:?} missing in English", locale.tag));
+            for ((key, message), base) in KEYS.iter().zip(catalog.messages).zip(CATALOGS[ENGLISH].messages) {
                 assert_eq!(
-                    placeholders(translated),
+                    placeholders(message),
                     placeholders(base),
                     "{}: placeholder mismatch on {key:?}",
-                    locale.tag
+                    catalog.tag
                 );
             }
         }
