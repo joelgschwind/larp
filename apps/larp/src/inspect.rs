@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use larp_pe::implib::ImportLibrary;
-use larp_pe::{ImageInfo, layout};
+use larp_pe::{ExportTarget, ImageInfo, layout};
 
 pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
     let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
@@ -11,8 +11,10 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
 
     println!("file           {}", file.display());
     println!("blake3         {}", blake3::hash(&data).to_hex());
-    if let Some(cv) = &info.codeview {
-        println!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key());
+    match larp_pe::codeview(&data) {
+        Ok(Some(cv)) => println!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key()),
+        Ok(None) => {}
+        Err(e) => println!("pdb            unreadable: {e}"),
     }
     println!(
         "kind           {}",
@@ -51,7 +53,7 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
     for s in &info.sections {
         println!(
             "  {:<8} rva {:#010x} vsize {:#010x} raw {:#010x} flags {:#010x}",
-            s.name.trim_end_matches('\0'),
+            s.name,
             s.rva,
             s.virtual_size,
             s.file_size,
@@ -84,14 +86,20 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
         }
     }
 
-    println!("\nexports        {}", info.exports.len());
+    let exports = match larp_pe::exports(&data) {
+        Ok(exports) => exports,
+        Err(e) => {
+            println!("\nexports        unreadable: {e}");
+            return Ok(());
+        }
+    };
+    println!("\nexports        {}", exports.len());
     if list_exports {
-        for e in &info.exports {
+        for e in &exports {
             let name = e.name.as_deref().unwrap_or("(by ordinal)");
-            match (&e.rva, &e.forward) {
-                (_, Some(fwd)) => println!("  {:>5}  {name} -> {fwd}", e.ordinal),
-                (Some(rva), _) => println!("  {:>5}  {name}  {rva:#x}", e.ordinal),
-                _ => println!("  {:>5}  {name}", e.ordinal),
+            match &e.target {
+                ExportTarget::Forward(to) => println!("  {:>5}  {name} -> {to}", e.ordinal),
+                ExportTarget::Rva(rva) => println!("  {:>5}  {name}  {rva:#x}", e.ordinal),
             }
         }
     }
