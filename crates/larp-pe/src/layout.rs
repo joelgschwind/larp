@@ -39,7 +39,6 @@ pub mod dir {
     pub const BASERELOC: usize = 5;
     pub const LOAD_CONFIG: usize = 10;
     pub const BOUND_IMPORT: usize = 11;
-    pub const IAT: usize = 12;
 }
 
 /// `IMAGE_FILE_HEADER::Characteristics` flags.
@@ -66,52 +65,44 @@ pub mod subsystem {
     pub const XBOX_CODE_CATALOG: u16 = 17;
 }
 
-/// Offset of the optional header from the start of the file.
-pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
-    let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE + FILE_HEADER_SIZE)
-}
-
 /// Offset of the file header from the start of the file.
 pub fn file_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
     lfanew.checked_add(NT_SIGNATURE_SIZE)
 }
 
-/// Offset of data directory `index` from the start of the file.
+/// Offset of the optional header from the start of the file.
+pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
+    file_header_offset(data)?.checked_add(FILE_HEADER_SIZE)
+}
+
+/// Offset of data directory `index` from the start of the file; `None` unless
+/// the header counts it, has room for it and the file holds all of it.
 pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
     let file = file_header_offset(data)?;
-    let size_of_opt =
-        read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
     let opt = optional_header_offset(data)?;
-    let count = read_u32(data, opt.checked_add(OPT_NUMBER_OF_RVA_AND_SIZES)?)? as usize;
-    if index >= count {
-        return None;
-    }
-    let rel = OPT_DATA_DIRECTORY.checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)?;
-    if rel.checked_add(DATA_DIRECTORY_SIZE)? > size_of_opt {
-        return None;
-    }
-    let at = opt.checked_add(rel)?;
-    if at.checked_add(DATA_DIRECTORY_SIZE)? > data.len() {
-        return None;
-    }
-    Some(at)
+    let size = read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)?;
+    let count = read_u32(data, opt.checked_add(OPT_NUMBER_OF_RVA_AND_SIZES)?)?;
+    let start = index.checked_mul(DATA_DIRECTORY_SIZE)?.checked_add(OPT_DATA_DIRECTORY)?;
+    let end = start.checked_add(DATA_DIRECTORY_SIZE)?;
+    let held = index < count as usize && end <= usize::from(size) && opt.checked_add(end)? <= data.len();
+    held.then_some(opt + start)
 }
 
 pub fn read_u16(data: &[u8], at: usize) -> Option<u16> {
-    let end = at.checked_add(2)?;
-    Some(u16::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+    read(data, at).map(u16::from_le_bytes)
 }
 
 pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+    read(data, at).map(u32::from_le_bytes)
 }
 
 pub fn read_u64(data: &[u8], at: usize) -> Option<u64> {
-    let end = at.checked_add(8)?;
-    Some(u64::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+    read(data, at).map(u64::from_le_bytes)
+}
+
+fn read<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    data.get(at..)?.first_chunk().copied()
 }
 
 #[cfg(test)]
@@ -158,5 +149,14 @@ mod tests {
         let buf = minimal_pe_header(size_of_opt, 16, 0xC8);
         assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
         assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
+
+    #[test]
+    fn a_read_past_the_end_is_none() {
+        let data = [1, 2, 3, 4, 5];
+        assert_eq!(read_u32(&data, 1), Some(0x0504_0302));
+        for at in [2, 5, 6, usize::MAX] {
+            assert_eq!(read_u32(&data, at), None, "{at}");
+        }
     }
 }

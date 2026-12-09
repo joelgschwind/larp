@@ -85,10 +85,7 @@ impl HostPolicy {
 /// The host's own `name` from the System32 DLL `dll`: what a title import
 /// of it is bound to when we do not override it.
 pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
-    let name = ImportSymbol::Name {
-        hint: 0,
-        name: name.into(),
-    };
+    let name = ImportSymbol::Name { name: name.into() };
     imp::resolve(dll, &name)
 }
 

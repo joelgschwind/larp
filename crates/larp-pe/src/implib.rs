@@ -1,12 +1,10 @@
-//! COFF import libraries (`.lib`).
-//!
-//! An umbrella import library tells us which DLL provides each API that a
-//! console title may link against. That is the map the runtime needs to
-//! decide which of our implementations answers which import.
+//! COFF import libraries (`.lib`): which DLL provides each function a title
+//! linked with the library may import (`larp lib-exports`).
 
 use object::read::archive::ArchiveFile;
-use object::read::coff::{ImportFile, ImportName, ImportType};
+use object::read::coff::{ImportFile, ImportName};
 
+use crate::image::utf8;
 use crate::{ImportSymbol, PeError};
 
 /// One `dll!export` pair described by an import library.
@@ -14,57 +12,41 @@ use crate::{ImportSymbol, PeError};
 pub struct LibImport {
     pub dll: String,
     pub export: ImportSymbol,
-    pub kind: LibImportKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LibImportKind {
-    Code,
-    Data,
-    Const,
+impl From<ImportFile<'_>> for LibImport {
+    fn from(import: ImportFile<'_>) -> Self {
+        LibImport {
+            dll: utf8(import.dll()),
+            export: match import.import() {
+                ImportName::Name(name) => ImportSymbol::Name { name: utf8(name) },
+                ImportName::Ordinal(ordinal) => ImportSymbol::Ordinal(ordinal),
+            },
+        }
+    }
 }
 
 /// Result of reading an import library.
 #[derive(Debug, Default)]
 pub struct ImportLibrary {
+    /// Sorted, each pair once.
     pub imports: Vec<LibImport>,
     /// Members that are not short-format import objects (regular objects,
-    /// long-format import descriptors). Reported so nothing is silently lost.
+    /// long-format import descriptors, members cut short). Counted so nothing
+    /// is silently lost.
     pub other_members: usize,
 }
 
 impl ImportLibrary {
     pub fn parse(data: &[u8]) -> Result<Self, PeError> {
-        let archive = ArchiveFile::parse(data)?;
         let mut lib = ImportLibrary::default();
-        for member in archive.members() {
-            let member = member?;
-            match member.data(data) {
-                Ok(bytes) => match ImportFile::parse(bytes) {
-                    Ok(import) => lib.imports.push(LibImport {
-                        dll: String::from_utf8_lossy(import.dll()).into_owned(),
-                        export: match import.import() {
-                            ImportName::Name(name) => ImportSymbol::Name {
-                                hint: 0,
-                                name: String::from_utf8_lossy(name).into_owned(),
-                            },
-                            ImportName::Ordinal(o) => ImportSymbol::Ordinal(o),
-                        },
-                        kind: match import.import_type() {
-                            ImportType::Code => LibImportKind::Code,
-                            ImportType::Data => LibImportKind::Data,
-                            ImportType::Const => LibImportKind::Const,
-                        },
-                    }),
-                    Err(_) => lib.other_members += 1,
-                },
-                // A member whose declared size runs past the archive data is
-                // malformed, but it must not discard the whole library; count
-                // it like any other unreadable member.
+        for member in ArchiveFile::parse(data)?.members() {
+            match member?.data(data).and_then(ImportFile::parse) {
+                Ok(import) => lib.imports.push(import.into()),
                 Err(_) => lib.other_members += 1,
             }
         }
-        lib.imports.sort();
+        lib.imports.sort_unstable();
         lib.imports.dedup();
         Ok(lib)
     }
@@ -92,6 +74,36 @@ mod tests {
         data.extend_from_slice(&member_header(4));
         data.extend_from_slice(b"junk");
         data
+    }
+
+    /// A short-format import object of `dll!name`.
+    fn import_object(name: &str, dll: &str) -> Vec<u8> {
+        let strings = format!("{name}\0{dll}\0");
+        let mut data = Vec::new();
+        // Signature (0, 0xFFFF), version, machine.
+        for field in [0, 0xFFFF, 0, crate::MACHINE_AMD64] {
+            data.extend(field.to_le_bytes());
+        }
+        data.extend(0u32.to_le_bytes()); // time stamp
+        data.extend((strings.len() as u32).to_le_bytes());
+        data.extend(0u16.to_le_bytes()); // ordinal or hint
+        data.extend((1u16 << 2).to_le_bytes()); // code, imported by its name
+        data.extend(strings.as_bytes());
+        data
+    }
+
+    #[test]
+    fn imports_are_sorted_and_listed_once() {
+        let mut data = b"!<arch>\n".to_vec();
+        for name in ["g", "f", "g"] {
+            let object = import_object(name, "a.dll");
+            data.extend(member_header(object.len()));
+            data.extend(&object);
+            data.resize(data.len().next_multiple_of(2), b'\n');
+        }
+        let lib = ImportLibrary::parse(&data).expect("a valid library");
+        let named: Vec<_> = lib.imports.iter().map(|i| format!("{}!{}", i.dll, i.export)).collect();
+        assert_eq!((named, lib.other_members), (vec!["a.dll!f".to_owned(), "a.dll!g".to_owned()], 0));
     }
 
     #[test]
