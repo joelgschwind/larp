@@ -10,10 +10,10 @@
 //! the thread's context and steps over it. Everything else is left to the
 //! caller (`ud2`, the title's own trap, among it).
 //!
-//! The handler runs very often: the title zeroes memory with a `clzero` loop
-//! all through a frame, one exception per 64-byte line. So that loop is
-//! recognised and done whole in one exception, and Windows is asked as little
-//! as possible. How far a loop may write is asked once per region and
+//! The title zeroes memory with a `clzero` loop all through a frame, one
+//! exception per 64-byte line. Most of these loops are replaced before the
+//! title runs (`crate::zeroing`); one that is not is recognised and done whole
+//! in one exception, and Windows is asked as little as possible. How far a loop may write is asked once per region and
 //! remembered per thread ([`Regions`]): a `VirtualQuery` walks the pages of
 //! the region it answers for and takes milliseconds in the title's large
 //! heaps. Whether the page after the faulting instruction's may be read, once
@@ -240,6 +240,16 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     Decoded { op, next, short }
 }
 
+/// The zeroing loop at `ip`, if `bytes` begin with one: its limit
+/// register's number, and the address after it.
+pub(crate) fn zero_loop(bytes: &[u8], ip: u64) -> Option<(usize, u64)> {
+    let decoded = classify(bytes, ip);
+    match decoded.op {
+        Some(Op::ZeroLoop { limit, .. }) => Some((limit, decoded.next)),
+        _ => None,
+    }
+}
+
 /// What follows a `clzero`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
@@ -379,7 +389,7 @@ fn field_of(control: u64) -> (u8, u8) {
 }
 
 /// The arithmetic flags of `cmp a, b` (of `a - b`).
-fn cmp_flags(a: u64, b: u64) -> u32 {
+pub(crate) fn cmp_flags(a: u64, b: u64) -> u32 {
     let r = a.wrapping_sub(b);
     let mut flags = 0;
     if a < b {
@@ -564,8 +574,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> bool {
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
-        tracing::debug!(
+        // In every log: so many exceptions cost frame time, and say which
+        // instruction to replace next.
+        tracing::info!(
             emulated = count,
+            last = name,
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"

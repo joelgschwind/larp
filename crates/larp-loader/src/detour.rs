@@ -94,10 +94,14 @@ fn branch(
 
 /// Where a branch at `target` goes to get to `hook`: the hook itself if it
 /// is in reach, else a relay of ours.
-fn reachable(target: usize, hook: usize) -> Result<usize, DetourError> {
+pub(crate) fn reachable(
+    writing: &Writing,
+    target: usize,
+    hook: usize,
+) -> Result<usize, DetourError> {
     match rel32(target + 5, hook) {
         Some(_) => Ok(hook),
-        None => POOL.place(target, &code::jump(hook)),
+        None => POOL.place_with(writing, target, JUMP_LEN, |_| Ok(code::jump(hook).to_vec())),
     }
 }
 
@@ -205,8 +209,15 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     // contract.
     unsafe {
         check_displaced(target, entry)?;
-        let jump = branch(0xE9, target, reachable(target, hook)?, entry.len(), 0xCC)?;
-        Writable::new(&Writing::begin(), target, entry.len())?.write(&jump);
+        let writing = Writing::begin();
+        let jump = branch(
+            0xE9,
+            target,
+            reachable(&writing, target, hook)?,
+            entry.len(),
+            0xCC,
+        )?;
+        Writable::new(&writing, target, entry.len())?.write(&jump);
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -233,8 +244,15 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     // SAFETY: a call of mapped code that no thread runs, by contract.
     unsafe {
         check(target, old)?;
-        let call = branch(0xE8, target, reachable(target, hook)?, old.len(), 0x90)?;
-        Writable::new(&Writing::begin(), target, old.len())?.write(&call);
+        let writing = Writing::begin();
+        let call = branch(
+            0xE8,
+            target,
+            reachable(&writing, target, hook)?,
+            old.len(),
+            0x90,
+        )?;
+        Writable::new(&writing, target, old.len())?.write(&call);
     }
     Ok(())
 }
