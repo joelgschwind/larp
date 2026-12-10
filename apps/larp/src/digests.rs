@@ -12,7 +12,6 @@
 //! translation that panics is an outcome like any other.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -117,9 +116,9 @@ fn translate_all(
                     }
                     let name = &hash.to_hex()[..16];
                     let start = Instant::now();
-                    let shader = attempt(|| emit::translate(&container));
-                    let pixel = matches!(&shader, Ok(Ok(s)) if s.stage == HwStage::Ps);
-                    let masked = pixel.then(|| attempt(|| emit::translate_quad_masked(&container)));
+                    let shader = emit::translate(&container);
+                    let pixel = matches!(&shader, Ok(s) if s.stage == HwStage::Ps);
+                    let masked = pixel.then(|| emit::translate_quad_masked(&container));
                     spent.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     mine.insert(format!("{name} {host}"), outcome(shader));
                     if let Some(masked) = masked {
@@ -134,17 +133,11 @@ fn translate_all(
     (all, spent.into_inner())
 }
 
-type Attempt = std::thread::Result<Result<HostShader, ShaderError>>;
-
-fn attempt(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Attempt {
-    catch_unwind(AssertUnwindSafe(translate))
-}
-
 /// `ok`, the stage, the container's size and digest, and the digest of what
 /// the host binds; or why there is none.
-fn outcome(result: Attempt) -> String {
+fn outcome(result: Result<HostShader, ShaderError>) -> String {
     match result {
-        Ok(Ok(mut shader)) => {
+        Ok(mut shader) => {
             let dxil = std::mem::take(&mut shader.dxil);
             // Every other field, those added later included.
             let bindings = blake3::hash(format!("{shader:?}").as_bytes());
@@ -156,8 +149,9 @@ fn outcome(result: Attempt) -> String {
                 &bindings.to_hex()[..16]
             )
         }
-        Ok(Err(e)) => format!("refused: {e}").replace(['\r', '\n'], " "),
-        Err(_) => "panicked".into(),
+        // Not its text, which names a place in the translator's source.
+        Err(ShaderError::Failed(_)) => "panicked".into(),
+        Err(e) => format!("refused: {e}").replace(['\r', '\n'], " "),
     }
 }
 
@@ -236,6 +230,6 @@ mod tests {
         let (all, _) = translate_all(&[source(), source()], &seen, "wave64", 4);
         let outcome: Vec<_> = all.values().collect();
         assert_eq!(outcome, ["refused: not a DXBC container"]);
-        assert_eq!(super::outcome(attempt(|| panic!("a fault"))), "panicked");
+        assert_eq!(super::outcome(Err(ShaderError::Failed("a fault".into()))), "panicked");
     }
 }

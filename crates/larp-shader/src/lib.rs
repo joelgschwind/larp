@@ -35,6 +35,39 @@ pub enum ShaderError {
     /// Valid code the translator cannot handle yet: an opcode name or a construct.
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
+    /// The translator broke one of its own rules (a panic, [`caught`]).
+    #[error("the translator failed: {0}")]
+    Failed(String),
+}
+
+/// Runs a translation; a panic in it is an error of that one shader. The panic hook has
+/// reported it by then, with its place. `f` may be given up half-way: what it changes is its
+/// own, but for this thread's settings, which [`scoped`] puts back.
+pub(crate) fn caught<R>(f: impl FnOnce() -> Result<R, ShaderError>) -> Result<R, ShaderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let what = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        Err(ShaderError::Failed(what.unwrap_or("a panic").to_owned()))
+    })
+}
+
+/// Runs `f` with this thread's `setting` at `value`. The one before is back when `f` returns or
+/// unwinds, so a program that fails does not change the translation of the next.
+pub(crate) fn scoped<T: Copy + 'static, R>(
+    setting: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(setting, setting.replace(value));
+    f()
 }
 
 /// Subsystem sources included per-program via [`emit::rules_for`] rather than
@@ -134,3 +167,25 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A panic is an error of the shader it happened to, and the settings it was translated
+    /// with do not stay for the next one.
+    #[test]
+    fn a_panic_is_an_error_and_leaves_no_setting_behind() {
+        thread_local!(static SETTING: Cell<u32> = const { Cell::new(1) });
+        let failed = caught::<()>(|| {
+            scoped(&SETTING, 2, || {
+                scoped(&SETTING, 3, || panic!("rule {} broken", SETTING.get()))
+            })
+        });
+        assert_eq!(failed, Err(ShaderError::Failed("rule 3 broken".to_owned())));
+        assert_eq!(SETTING.get(), 1);
+        assert_eq!(caught(|| Ok(scoped(&SETTING, 4, || SETTING.get()))), Ok(4));
+        assert_eq!(SETTING.get(), 1);
+    }
+}
