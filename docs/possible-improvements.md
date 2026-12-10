@@ -16,6 +16,13 @@ A diagnostics build prints the time per phase (read, inflate, unpack, write, sto
 
 - **AVX2 for BCPack. Measure first.** Needs `unsafe` and a check of the CPU at run time, so it is only worth it if the report above still shows unpacking as the bottleneck.
 
+## Translated shaders (`larp-gpu`, `shader_cache.rs`)
+
+Both need a change to `shader_cache.rs`. Its text is part of the cache key, so any edit has every user's shaders translated again once. Do them together with a change that costs that anyway, such as the overhaul of `larp-shader`.
+
+- **Keep a translation that cannot be saved.** If the cache folder is full or read-only, `cached` returns the write's error and drops the finished translation, so the pipeline that needs the shader is not made. It should use the translation and warn once.
+- **One file access less per shader.** A lookup first checks that the file exists and then opens it. Opening it directly saves a file access for every shader found. **Measure first**, on Windows with a virus scanner running.
+
 ## Smaller clean-ups
 
 - **`larp-loader`:** the parsed image information is cloned whole where it could be shared, and the constant `SCN_MEM_EXECUTE` is defined twice (`windows.rs`, `tls.rs`).
@@ -30,7 +37,7 @@ A diagnostics build prints the time per phase (read, inflate, unpack, write, sto
 
 ## Waiting for a Windows test
 
-The overhauls of `larp-core`, `larp-pe` and `larp-tracy` (merged) and of `larp-formats` (branch `refactor/larp-formats`) were tested on Linux only. Still open:
+The overhauls of `larp-core`, `larp-pe` and `larp-tracy` (merged) and of `larp-formats`, `larp-game` and `larp-pipeline` (branches `refactor/…`) were tested on Linux only. Still open:
 
 - [ ] `cargo test --workspace` on Windows
 - [ ] `cargo check --workspace --features diagnostics`
