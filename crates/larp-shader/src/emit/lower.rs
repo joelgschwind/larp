@@ -7,7 +7,7 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::collections::BTreeMap;
-use crate::hash::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet, Lists, PerValue};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
@@ -227,9 +227,9 @@ fn half_shift(width: u32) -> u32 {
 /// all translation time.
 pub(super) struct Readers {
     /// The phis a value is an argument of.
-    pub(super) phis: HashMap<Value, Vec<Value>>,
+    pub(super) phis: Lists<Value>,
     /// The instructions that read a value.
-    pub(super) insts: HashMap<Value, Vec<Site>>,
+    pub(super) insts: Lists<Site>,
     /// The descriptors built from what a load loads.
     taken: HashMap<Site, HashSet<Site>>,
     /// Per scalar load, the resource descriptors with a leaf made of its dwords: (descriptor,
@@ -241,25 +241,7 @@ pub(super) struct Readers {
 
 impl Readers {
     fn of(p: &Program, res: &Resources) -> Self {
-        let mut r = Readers {
-            phis: HashMap::default(),
-            insts: HashMap::default(),
-            taken: HashMap::default(),
-            loaded_uses: HashMap::default(),
-            sampler_loads: HashSet::default(),
-        };
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &a in &phi.args {
-                    r.phis.entry(a).or_default().push(phi.value);
-                }
-            }
-            for (i, at) in block.insts.iter().enumerate() {
-                for &(_, v) in &at.reads {
-                    r.insts.entry(v).or_default().push((b, i));
-                }
-            }
-        }
+        let mut r = Self::from_program(p);
         for d in &res.descriptors {
             let mut mine: Vec<Site> = Vec::new();
             for leaf in d.source.leaves() {
@@ -283,28 +265,19 @@ impl Readers {
         r
     }
 
-    #[cfg(test)]
+    /// Without what is known of the program's descriptors.
     pub(super) fn from_program(p: &Program) -> Self {
-        let mut r = Readers {
-            phis: HashMap::default(),
-            insts: HashMap::default(),
+        let phis = p.blocks.iter().flat_map(|b| &b.phis);
+        let insts = p.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst))
+        });
+        Readers {
+            phis: Lists::of(phis.flat_map(|phi| phi.args.iter().map(|&a| (a, phi.value)))),
+            insts: Lists::of(insts.flat_map(|(site, inst)| inst.reads.iter().map(move |r| (r.1, site)))),
             taken: HashMap::default(),
             loaded_uses: HashMap::default(),
             sampler_loads: HashSet::default(),
-        };
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &a in &phi.args {
-                    r.phis.entry(a).or_default().push(phi.value);
-                }
-            }
-            for (i, at) in block.insts.iter().enumerate() {
-                for &(_, v) in &at.reads {
-                    r.insts.entry(v).or_default().push((b, i));
-                }
-            }
         }
-        r
     }
 }
 
@@ -313,14 +286,14 @@ impl Readers {
 /// so made once and borrowed by each (each field is the [`Lower`] field of its name). A program
 /// that needs many attempts spent a large part of its lowering building these again for each.
 struct Fixed<'a> {
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: PerValue<(usize, usize)>,
     readers: Readers,
     params: HashMap<Value, (usize, u32)>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    def_block: HashMap<Value, usize>,
+    def_block: PerValue<usize>,
     round16: Vec<Option<u8>>,
     /// [`all_lane_blocks`], made at the first attempt that needs it ([`Fixed::whole_blocks`]):
     /// a program with no descriptor join and no left-out branch never pays for it.
@@ -334,7 +307,7 @@ struct Fixed<'a> {
 impl<'a> Fixed<'a> {
     fn new(x: &'a Parts<'a>) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::default();
+        let mut phi_at = PerValue::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -454,12 +427,26 @@ impl<C: Copy + Ord + std::hash::Hash> Walked<C> {
     }
 }
 
+/// Whether an instruction exports, stores, or changes memory: what it does is seen outside its
+/// results. The kind is asked before the name, which few instructions then have searched.
+fn writes_memory(inst: &Inst) -> bool {
+    let name = inst.name();
+    match inst.fields {
+        Fields::Exp { .. } => true,
+        Fields::Flat { .. } => !name.starts_with("global_load_"),
+        Fields::Ds { .. } => {
+            !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+        }
+        Fields::Smem { .. } | Fields::Buffer { .. } | Fields::Image { .. } => {
+            name.contains("store") || name.contains("atomic")
+        }
+        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Valu(_) | Fields::Vintrp { .. } => false,
+    }
+}
+
 pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, depth: u32) -> bool {
-    let Some(sites) = readers.insts.get(&v) else {
-        return false;
-    };
     let mut prev = None;
-    for &(b, idx) in sites {
+    for &(b, idx) in readers.insts.get(v) {
         if prev == Some((b, idx)) {
             continue;
         }
@@ -497,8 +484,8 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
-    vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
+    vals: PerValue<Val>,
+    floats: PerValue<V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -507,9 +494,9 @@ struct Lower<'a> {
     bools: HashMap<(usize, bool, Bool), V>,
     /// The lane booleans as they are lowered ([`Self::boolean`]).
     reordered: Reordered,
-    lane_bits: HashMap<Value, V>,
+    lane_bits: PerValue<V>,
     /// IR phi location by value.
-    phi_at: &'a HashMap<Value, (usize, usize)>,
+    phi_at: &'a PerValue<(usize, usize)>,
     /// Who reads each value, for [`Self::read_as_numbers`].
     readers: &'a Readers,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
@@ -643,7 +630,7 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
     /// Block writing each value.
-    def_block: &'a HashMap<Value, usize>,
+    def_block: &'a PerValue<usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// The console instruction being lowered: its block and index there.
@@ -1827,16 +1814,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     Err(why) if check => return Err((inst.machine.offset, why)),
                     Err(_) => (Wave::Mixed, false),
                 };
-                // the same test as `Lower::inst`'s `effect`
-                let effect = matches!(inst.fields, Fields::Exp { .. })
-                    || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
-                    || name.contains("store")
-                    || name.contains("atomic")
-                    || matches!(inst.fields, Fields::Ds { .. })
-                        && !(name.starts_with("ds_read")
-                            || name.starts_with("ds_swizzle")
-                            || name.contains("permute"));
-                if check && effect && !reserved && first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                if check && writes_memory(inst) && !reserved && first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err((inst.machine.offset, EFFECT));
                 }
                 let guard = st.guards[b][i];
@@ -3043,13 +3021,13 @@ impl<'a> Lower<'a> {
             x,
             bad,
             lane_fail: HashMap::default(),
-            vals: HashMap::default(),
-            floats: HashMap::default(),
+            vals: PerValue::default(),
+            floats: PerValue::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::default(),
             reordered: Reordered::new(&x.st.bools),
-            lane_bits: HashMap::default(),
+            lane_bits: PerValue::default(),
             phi_at: &fixed.phi_at,
             readers: &fixed.readers,
             mask_phis: HashMap::default(),
@@ -5137,10 +5115,10 @@ impl<'a> Lower<'a> {
                 continue;
             }
             best.insert(val, depth);
-            for &phi in r.phis.get(&val).into_iter().flatten() {
+            for &phi in r.phis.get(val) {
                 work.push((phi, depth));
             }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+            for &(b, i) in r.insts.get(val) {
                 let u = &p.blocks[b].insts[i];
                 let operands = crate::ir::operand_reads(p, u);
                 let regs: Vec<Reg> = u
@@ -6249,6 +6227,15 @@ impl<'a> Lower<'a> {
     }
 
     // ---- results ----
+
+    /// What `inst` wrote and was not given a number is a lane mask, and no number.
+    fn masks_only(&mut self, inst: &Inst) {
+        for &(_, w) in &inst.writes {
+            if !self.vals.contains_key(&w) {
+                self.vals.insert(w, Val::Missing(LANE_MASK));
+            }
+        }
+    }
 
     fn set(&mut self, v: Option<Value>, val: Val) {
         if let Some(v) = v {
@@ -7585,15 +7572,7 @@ impl<'a> Lower<'a> {
             // each host wave answers for itself.
             MaskData::None => self.uniform_test(inst),
         };
-        let effect = matches!(inst.fields, Fields::Exp { .. })
-            || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
-            || name.contains("store")
-            || name.contains("atomic")
-            || name == "s_barrier"
-            || matches!(inst.fields, Fields::Ds { .. })
-                && !(name.starts_with("ds_read")
-                    || name.starts_with("ds_swizzle")
-                    || name.contains("permute"));
+        let effect = writes_memory(inst) || name == "s_barrier";
         // Memory loads behind a branch a stripped form left out: skipped by a wave with no
         // lane left (`gone`), runs of them together. Stores and atomics are held off by
         // their guard; lane shuffles through the LDS instructions touch no memory.
@@ -9636,7 +9615,7 @@ impl<'a> Lower<'a> {
         let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
         let mut work: Vec<Value> = values.iter().copied().collect();
         while let Some(v) = work.pop() {
-            for &phi in r.phis.get(&v).into_iter().flatten() {
+            for &phi in r.phis.get(v) {
                 if values.insert(phi) {
                     work.push(phi);
                 }
@@ -9644,7 +9623,7 @@ impl<'a> Lower<'a> {
         }
         let none = HashSet::default();
         let takes = r.taken.get(&site).unwrap_or(&none);
-        values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
+        values.iter().flat_map(|v| r.insts.get(*v)).any(|&(b, i)| {
             let at = &p.blocks[b].insts[i];
             !takes.contains(&(b, i)) && {
                 let operands = crate::ir::operand_reads(p, at);
@@ -10545,11 +10524,7 @@ impl<'a> Lower<'a> {
                 {
                     self.lane_bits.insert(w, carry);
                 }
-                for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
-                }
+                self.masks_only(inst);
                 Ok(())
             }
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
@@ -10800,11 +10775,7 @@ impl<'a> Lower<'a> {
                 {
                     self.lane_bits.insert(w, flag);
                 }
-                for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
-                }
+                self.masks_only(inst);
                 Ok(())
             }
             "v_div_fmas_f32" => {
@@ -11246,11 +11217,7 @@ impl<'a> Lower<'a> {
                 {
                     self.lane_bits.insert(w, carry);
                 }
-                for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
-                }
+                self.masks_only(inst);
                 Ok(())
             }
             "v_readlane_b32" => {
@@ -12745,11 +12712,7 @@ impl<'a> Lower<'a> {
         if let Some(lo) = code.and_then(|c| inst.write(Reg::S(c))) {
             self.lane_bits.insert(lo, r);
         }
-        for &(_, w) in &inst.writes {
-            self.vals
-                .entry(w)
-                .or_insert(Val::Missing("a lane mask read as data"));
-        }
+        self.masks_only(inst);
     }
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
@@ -13912,12 +13875,12 @@ impl<'a> Lower<'a> {
         }
         let mut saw_int = false;
         while let Some(val) = work.pop() {
-            for &phi in r.phis.get(&val).into_iter().flatten() {
+            for &phi in r.phis.get(val) {
                 if seen.insert(phi) {
                     work.push(phi);
                 }
             }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+            for &(b, i) in r.insts.get(val) {
                 let u = &p.blocks[b].insts[i];
                 let operands = crate::ir::operand_reads(p, u);
                 let regs: Vec<Reg> = u

@@ -24,43 +24,39 @@ pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Va
     let mut seen = HashSet::from_iter([value]);
     let mut todo = vec![value];
     while let Some(value) = todo.pop() {
-        if let Some(phis) = readers.phis.get(&value) {
-            for &phi_val in phis {
-                if seen.insert(phi_val) {
-                    todo.push(phi_val);
-                }
+        for &phi_val in readers.phis.get(value) {
+            if seen.insert(phi_val) {
+                todo.push(phi_val);
             }
         }
-        if let Some(sites) = readers.insts.get(&value) {
-            let mut prev = None;
-            for &(b, idx) in sites {
-                if prev == Some((b, idx)) {
-                    continue;
-                }
-                prev = Some((b, idx));
-                let i = &p.blocks[b].insts[idx];
-                let operands = crate::ir::operand_reads(p, i);
-                if !i.reads.iter().any(|r| r.1 == value && operands.contains(&r.0)) {
-                    continue;
-                }
-                used = true;
-                let Fields::Valu(v) = &i.fields else {
-                    return false;
-                };
-                match i.name() {
-                    "v_cvt_f32_f16" => {}
-                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                        let whole = v.src.iter().enumerate().any(|(k, op)| {
-                            matches!(*op, Operand::Vector { reg, .. }
-                                if i.reads.iter().any(|r| r.1 == value && r.0 == Reg::V(reg) && operands.contains(&r.0)))
-                                && v.opsel_hi >> k & 1 == 0
-                        });
-                        if whole {
-                            return false;
-                        }
+        let mut prev = None;
+        for &(b, idx) in readers.insts.get(value) {
+            if prev == Some((b, idx)) {
+                continue;
+            }
+            prev = Some((b, idx));
+            let i = &p.blocks[b].insts[idx];
+            let operands = crate::ir::operand_reads(p, i);
+            if !i.reads.iter().any(|r| r.1 == value && operands.contains(&r.0)) {
+                continue;
+            }
+            used = true;
+            let Fields::Valu(v) = &i.fields else {
+                return false;
+            };
+            match i.name() {
+                "v_cvt_f32_f16" => {}
+                "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                    let whole = v.src.iter().enumerate().any(|(k, op)| {
+                        matches!(*op, Operand::Vector { reg, .. }
+                            if i.reads.iter().any(|r| r.1 == value && r.0 == Reg::V(reg) && operands.contains(&r.0)))
+                            && v.opsel_hi >> k & 1 == 0
+                    });
+                    if whole {
+                        return false;
                     }
-                    _ => return false,
                 }
+                _ => return false,
             }
         }
     }
