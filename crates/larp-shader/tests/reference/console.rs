@@ -8,13 +8,11 @@ use larp_shader::{
     resource, structure,
 };
 
-/// Lanes of the programs: one wave of 32, the thread group's.
-pub const LANES: usize = 32;
-
-/// Translates `code` as a wave32 compute program of one wave. On entry, `s0`
+/// Translates `code` as a compute program of one wave of `lanes` (32 or 64),
+/// its thread group. On entry, `s0`
 /// to `s3` hold root constants, `s4` the offset of a view table whose first
 /// entry is the buffer, `v0` the lane's number.
-pub fn translate(code: &[u32]) -> Result<HostShader, ShaderError> {
+pub fn translate(code: &[u32], lanes: usize) -> Result<HostShader, ShaderError> {
     let table = |dwords| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -25,7 +23,7 @@ pub fn translate(code: &[u32]) -> Result<HostShader, ShaderError> {
     };
     let native = NativeProgram {
         stage: HwStage::Cs,
-        wave64: false,
+        wave64: lanes == 64,
         vgprs: 64,
         layout: vec![
             RootParam {
@@ -50,7 +48,7 @@ pub fn translate(code: &[u32]) -> Result<HostShader, ShaderError> {
         // Five user registers.
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
-            threads: [LANES as u32, 1, 1],
+            threads: [lanes as u32, 1, 1],
         }),
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
