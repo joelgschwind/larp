@@ -286,6 +286,14 @@ impl Readers {
 /// so made once and borrowed by each (each field is the [`Lower`] field of its name). A program
 /// that needs many attempts spent a large part of its lowering building these again for each.
 struct Fixed<'a> {
+    /// The blocks a program reaches, in reverse postorder, and each one's place there
+    /// (`usize::MAX`: not reached).
+    order: Vec<usize>,
+    rpo: Vec<usize>,
+    /// The headers of the loops that count their rounds ([`endless`]).
+    endless: HashSet<usize>,
+    /// [`Fixed::crosses`].
+    crosses: std::cell::OnceCell<bool>,
     phi_at: PerValue<(usize, usize)>,
     readers: Readers,
     params: HashMap<Value, (usize, u32)>,
@@ -307,16 +315,19 @@ struct Fixed<'a> {
 impl<'a> Fixed<'a> {
     fn new(x: &'a Parts<'a>) -> Self {
         let p = x.p;
-        let mut phi_at = PerValue::default();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            rpo[b] = n;
         }
         let whole_blocks = std::cell::OnceCell::new();
         let left = crate::ir::left(p);
         Fixed {
-            phi_at,
+            endless: endless(p, &order, &rpo),
+            order,
+            rpo,
+            crosses: std::cell::OnceCell::new(),
+            phi_at: p.joins(),
             readers: Readers::of(p, x.res),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             descriptors: x
@@ -369,6 +380,21 @@ impl<'a> Fixed<'a> {
                     && (i.name().contains("store") || i.name().contains("atomic"))
             }),
         }
+    }
+
+    /// Whether lanes of one half of a console wave of 64 read those of the other.
+    fn crosses(&self, x: &Parts) -> bool {
+        *self.crosses.get_or_init(|| {
+            x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                let n = i.name();
+                n.starts_with("v_mbcnt")
+                    || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || n.starts_with("ds_permute")
+                    || reads_mask_as_data(x.st, i)
+            }) || lane_constant_masks(x.st)
+                // (a branch the wave takes together asks the wave)
+                || !x.st.wide.is_empty()
+        })
     }
 
     /// [`all_lane_blocks`] of `st` (the program's structure), made once for every attempt.
@@ -425,6 +451,18 @@ impl<C: Copy + Ord + std::hash::Hash> Walked<C> {
         }
         !seen
     }
+}
+
+/// The headers of the loops whose rounds are counted, to leave them at the limit
+/// ([`LOOP_LIMIT`]): all but those that count to a literal ([`super::counted`]), which end by
+/// what the code states.
+fn endless(p: &Program, order: &[usize], rpo: &[usize]) -> HashSet<usize> {
+    let counted = std::cell::LazyCell::new(|| super::counted::Counted::new(p));
+    let header = |&b: &usize| {
+        let back = |q: usize| rpo[q] != usize::MAX && rpo[b] <= rpo[q];
+        p.blocks[b].preds.iter().any(|&q| back(q)) && counted.passes(b, back).is_none()
+    };
+    order.iter().copied().filter(header).collect()
 }
 
 /// Whether an instruction exports, stores, or changes memory: what it does is seen outside its
@@ -546,7 +584,9 @@ struct Lower<'a> {
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
-    rpo: Vec<usize>,
+    rpo: &'a [usize],
+    order: &'a [usize],
+    endless: &'a HashSet<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
@@ -2792,18 +2832,14 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
-                let n = i.name();
-                implicit_derivatives(n)
-                    || n.starts_with("ds_swizzle")
-                    || n.contains("permute")
-                    || n.starts_with("v_mbcnt")
-                    || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                    || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+            console_lanes = fixed.crosses(x)
+                || insts().any(|i| {
+                    let n = i.name();
+                    implicit_derivatives(n)
+                        || matches!(i.fields, Fields::Ds { .. })
+                            && (n.starts_with("ds_swizzle") || n.contains("permute"))
+                        || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                });
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -2817,15 +2853,7 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
-                    let n = i.name();
-                    n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                if !fixed.crosses(x) && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
                     // (Groups of several console waves too: each console wave is two host
@@ -2909,7 +2937,7 @@ impl<'a> Lower<'a> {
                                 };
                                 lds_left = lds_left_out(p, x.st, blocks, meet);
                             }
-                            if crosses {
+                            if fixed.crosses(x) {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
@@ -3054,7 +3082,9 @@ impl<'a> Lower<'a> {
             constants: HashMap::default(),
             edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
-            rpo: vec![usize::MAX; p.blocks.len()],
+            order: &fixed.order,
+            rpo: &fixed.rpo,
+            endless: &fixed.endless,
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
             src0: None,
@@ -3708,10 +3738,7 @@ impl<'a> Lower<'a> {
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        for (n, &b) in order.iter().enumerate() {
-            self.rpo[b] = n;
-        }
+        let order = self.order;
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -3719,19 +3746,10 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
-        let mut counted = None;
-        for &b in &order {
-            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
-            if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
-            }
+        for &b in order.iter().filter(|b| self.endless.contains(b)) {
+            let blk = self.block[b].expect("reachable");
+            let phi = self.s.m.phi(blk, self.s.t.i32);
+            self.counters.insert(b, (phi, Vec::new()));
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -3759,7 +3777,7 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
-        for &b in &order {
+        for &b in order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]

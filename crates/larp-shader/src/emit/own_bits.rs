@@ -38,7 +38,7 @@
 //! left to the forms of the program in which every lane runs that code (`emit`'s retries: the
 //! skips left out, the branches around it taken wave-wide), where the halves do exchange.
 
-use crate::hash::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet, PerValue};
 
 use super::wave::{self, Op, Shape};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -86,7 +86,7 @@ struct Ctx<'a> {
     st: &'a Structured,
     users: HashMap<Value, Vec<User>>,
     /// The instruction writing each value.
-    def: HashMap<Value, (usize, usize)>,
+    def: PerValue<(usize, usize)>,
     /// Values an instruction reads, directly or through joins.
     live: HashSet<Value>,
     idom: Vec<usize>,
@@ -179,7 +179,6 @@ fn effect(inst: &Inst) -> bool {
 impl Ctx<'_> {
     fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
         let mut users: HashMap<Value, Vec<User>> = HashMap::default();
-        let mut def = HashMap::default();
         let mut live: HashSet<Value> = HashSet::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
@@ -187,13 +186,10 @@ impl Ctx<'_> {
                     users.entry(a).or_default().push(User::Phi(b, k));
                 }
             }
-            for (i, inst) in block.insts.iter().enumerate() {
+            for i in 0..block.insts.len() {
                 for v in used(p, st, b, i) {
                     users.entry(v).or_default().push(User::Inst(b, i));
                     live.insert(v);
-                }
-                for &(_, w) in &inst.writes {
-                    def.insert(w, (b, i));
                 }
             }
         }
@@ -222,7 +218,7 @@ impl Ctx<'_> {
             p,
             st,
             users,
-            def,
+            def: p.made(),
             live,
             idom,
             sections,

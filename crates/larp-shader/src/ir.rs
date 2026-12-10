@@ -17,6 +17,7 @@
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
+use crate::hash::PerValue;
 
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
@@ -156,6 +157,24 @@ impl Inst {
     /// The value this instruction writes to `reg`.
     pub fn write(&self, reg: Reg) -> Option<Value> {
         self.writes.iter().find(|w| w.0 == reg).map(|w| w.1)
+    }
+}
+
+impl Program {
+    /// The instruction that makes each value, as (block, instruction).
+    pub(crate) fn made(&self) -> PerValue<(usize, usize)> {
+        let insts = self.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst))
+        });
+        insts.flat_map(|(site, inst)| inst.writes.iter().map(move |w| (w.1, site))).collect()
+    }
+
+    /// The phi that makes each value, as (block, phi).
+    pub(crate) fn joins(&self) -> PerValue<(usize, usize)> {
+        let blocks = self.blocks.iter().enumerate();
+        blocks
+            .flat_map(|(b, block)| block.phis.iter().enumerate().map(move |(i, phi)| (phi.value, (b, i))))
+            .collect()
     }
 }
 

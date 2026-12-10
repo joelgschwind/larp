@@ -24,7 +24,7 @@
 //! lane's condition for leaving is that no lane of its quad is live
 //! ([`Atom::QuadLive`]), not that its own bit is clear.
 
-use crate::hash::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet, PerValue};
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
@@ -798,9 +798,9 @@ struct Lanes<'a> {
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
     /// Block and instruction index writing each value.
-    defs: HashMap<Value, (usize, usize)>,
+    defs: PerValue<(usize, usize)>,
     /// Block and index of each phi value.
-    phis: HashMap<Value, (usize, usize)>,
+    phis: PerValue<(usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
@@ -887,18 +887,9 @@ impl<'a> Lanes<'a> {
         }
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (HashMap::default(), HashMap::default());
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
-            }
-            for (i, phi) in block.phis.iter().enumerate() {
-                phis.insert(phi.value, (b, i));
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, v) in &inst.writes {
-                    defs.insert(v, (b, i));
-                }
             }
         }
         Ok(Lanes {
@@ -906,8 +897,8 @@ impl<'a> Lanes<'a> {
             order,
             index,
             incoming,
-            defs,
-            phis,
+            defs: p.made(),
+            phis: p.joins(),
             unresolved: HashSet::default(),
             derived_phis: HashSet::default(),
             b: Bools::new(),
