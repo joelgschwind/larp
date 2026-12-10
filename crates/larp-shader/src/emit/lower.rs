@@ -2934,7 +2934,7 @@ impl<'a> Lower<'a> {
                         if split && !own_barriers && !within(&once) {
                             let lane = half_lane(p, x.native);
                             if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
+                                lds_meet = Some((once.clone(), meet));
                                 lds_ok = true;
                             } else if !lds_ok
                                 && let Some(meet) = lds_meetings(p, x.st, &all, lane)
@@ -2969,7 +2969,12 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
-                                exchange = Some((s.lds_dwords, group <= 32, all));
+                                // An exchange is two barriers, so it too is kept out of the
+                                // tests of loops each lane leaves on its own (`once`). A group
+                                // of one host wave has none, and `alike` knows which loops the
+                                // wave leaves together.
+                                let blocks = if group <= 32 || alike.is_some() { all } else { once };
+                                exchange = Some((s.lds_dwords, group <= 32, blocks));
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }

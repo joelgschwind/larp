@@ -954,9 +954,64 @@ fn search(waves: Waves, across: bool) -> (f64, BTreeMap<String, usize>) {
     (ran as f64 / programs as f64, refused)
 }
 
+/// A loop each lane leaves on its own, with a count of lanes in the block that
+/// tests it and one that has the halves of the wave exchange before it.
+fn counts_in_a_loop() -> Vec<Inst> {
+    let (counter, saved) = (40, 20);
+    let rounds = named(INTEGERS, "v_and_b32");
+    let add = named(INTEGERS, "v_add_nc_u32");
+    let mut p = begin(&mut Random::new(1));
+    p.push(Inst::LanesBelow(FIRST_V, EXEC));
+    p.push(Inst::Vector(
+        rounds,
+        counter,
+        [Src::K(3), Src::V(0), Src::K(0)],
+    ));
+    p.push(Inst::Mask(MaskOp::Move, saved, Lanes::Of(EXEC), Lanes::All));
+    let top = p.len();
+    p.push(Inst::LanesBelow(FIRST_V + 1, EXEC));
+    p.push(Inst::Vector(
+        add,
+        counter,
+        [Src::K(u32::MAX), Src::V(counter), Src::K(0)],
+    ));
+    let more = Order {
+        number: 6,
+        signed: true,
+    };
+    p.push(Inst::Compare(more, VCC, Src::V(counter), Src::K(0)));
+    p.push(Inst::Mask(
+        MaskOp::And,
+        EXEC,
+        Lanes::Of(EXEC),
+        Lanes::Of(VCC),
+    ));
+    p.push(Inst::Branch(When::ExecNotZero, top));
+    p.push(Inst::Mask(MaskOp::Move, EXEC, Lanes::Of(saved), Lanes::All));
+    end(&mut p, false);
+    p
+}
+
 /// The host is the process's: one test sets it.
 #[test]
 fn random_programs_do_what_the_console_does() {
+    // The halves must not wait for each other in a loop that lanes leave one
+    // by one: the group's barriers would no longer be the same for all.
+    larp_shader::emit::set_host_max_wave(32);
+    larp_shader::emit::set_host_nvidia(true);
+    let outcome = run_both(
+        &counts_in_a_loop(),
+        Waves {
+            console: 64,
+            host: 32,
+        },
+        1,
+    );
+    assert!(
+        matches!(outcome, Outcome::Same | Outcome::Approximate),
+        "{outcome:?}"
+    );
+
     for (host, nvidia) in [(32, true), (64, false)] {
         larp_shader::emit::set_host_max_wave(host as u32);
         larp_shader::emit::set_host_nvidia(nvidia);
