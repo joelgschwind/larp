@@ -859,7 +859,8 @@ struct Span {
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
+/// [`super::loop_limit`] says otherwise; each stage puts a lower limit of its own
+/// in its place ([`Lower::count_iteration`]). The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
 /// until the driver resets it. A lane that reaches the limit leaves the
@@ -898,8 +899,6 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
-/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
-/// bit) as a number.
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
@@ -7030,7 +7029,7 @@ impl<'a> Lower<'a> {
         };
         let input = |v: Value| {
             p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-                Reg::V(c @ 0..=2) => u8::try_from(c).ok(),
+                Reg::V(c @ 0..=2) => Some(c),
                 _ => None,
             })
         };
@@ -9508,6 +9507,11 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// [`all_lane_blocks`] of the program.
+    fn whole_blocks(&self) -> Option<&[bool]> {
+        self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
+    }
+
     /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
     /// ([`Self::joined_alike`]). Where it can, the console still holds one descriptor for the
     /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
@@ -9521,10 +9525,6 @@ impl<'a> Lower<'a> {
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
     /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
-    fn whole_blocks(&self) -> Option<&[bool]> {
-        self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
-    }
-
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
         if self.joined_alike(src) {
             return Ok(false);

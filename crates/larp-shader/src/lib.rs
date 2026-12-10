@@ -5,6 +5,34 @@
 //! `XDAT` table before it indexing blobs after it, among them `xbop`
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
+//!
+//! # From container to host shader
+//!
+//! [`emit::translate`] takes these steps:
+//!
+//! 1. [`native`] unpacks the GFX10 program and what the console compiler noted about its inputs,
+//!    root signature and resources; [`gfx10`] decodes the instructions.
+//! 2. [`ir`] gives every register write a value of its own (SSA), one instruction for one
+//!    ([`spill`] first puts back user data a compute program reads from a table).
+//! 3. [`structure`] turns the lane masks into a condition per lane: the program as one lane runs
+//!    it, which is how DXIL is written.
+//! 4. [`resource`] finds where each descriptor comes from, [`io`] what inputs and exports mean.
+//! 5. [`emit`] writes the DXIL: `lower.rs` one instruction after another, `bitcode.rs` and its
+//!    clean-up `bitcode/opt.rs` the module, `container.rs` what is around it.
+//!
+//! A program can need several attempts. `lower.rs` starts over when a value that has no host
+//! form turns out to be read. A console wave of 64 lanes on a host with waves of 32 (NVIDIA) is
+//! tried in several forms, exact ones first, until one fits (`emit_forms` in `emit/mod.rs`).
+//! What applies to single programs of the title is in `emit/by_hash`.
+//!
+//! # What has to hold
+//!
+//! - The same container gives the same bytes on the same kind of host. Drivers keep pipelines by
+//!   them, and `larp translate --digests` and `--against` compare two builds by them. So nothing
+//!   may follow the order of a hash table, or what was translated before.
+//! - A shader that cannot be translated is an error, never a guess. Known exceptions are marked
+//!   `shortcut:` where they are made.
+//! - Every file here is in one of the lists below, which the shader cache keys on.
 
 pub mod bvh;
 pub mod dxbc;

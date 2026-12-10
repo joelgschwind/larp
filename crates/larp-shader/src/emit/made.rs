@@ -525,13 +525,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             }
             // What the read is made of, and whether every lane of the console wave that
             // holds it holds the same: see [`alike`].
-            match alike(p, &def, &regions, w, b) {
-                Ok((needed, compares)) => {
-                    made.reads.insert((b, i));
-                    made.needed.extend(needed);
-                    made.compares.extend(compares);
-                }
-                Err(_) => {}
+            if let Ok((needed, compares)) = alike(p, &def, &regions, w, b) {
+                made.reads.insert((b, i));
+                made.needed.extend(needed);
+                made.compares.extend(compares);
             }
         }
     }
