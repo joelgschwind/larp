@@ -43,10 +43,13 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
+use std::cell::UnsafeCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
+
+use crate::kept::Kept;
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -107,37 +110,37 @@ impl Live {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+///
+/// The added threads look here at every change of a texture's state, so the
+/// table takes no lock ([`Kept`]).
+static TRACK: Kept<[AtomicU64; 6], 1, 0x1_0000> = Kept::new();
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
+    &TRACK.get_or_add([entry])[((slot - BUILT) * 2 + kind).min(5)]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        for cell in cells.iter() {
-            cell.store(0, Ordering::Relaxed);
-        }
+    for cell in TRACK.get([entry]).into_iter().flatten() {
+        cell.store(0, Ordering::Relaxed);
     }
 }
 
 /// A view as the title keeps it (`rage_tex_view`): the texture at +8, the
 /// range of its last transition at +0x12, its descriptor at +0x18.
+#[derive(Default)]
 #[repr(C, align(16))]
-struct View([u8; 32]);
+struct View(UnsafeCell<[u8; 32]>);
+
+// SAFETY: a view belongs to one thread of the title's (`shadow_view`), which
+// alone uses its bytes.
+unsafe impl Sync for View {}
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: Kept<View, 3, 0x400> = Kept::new();
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -146,17 +149,14 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let view = SHADOW_VIEWS.get_or_add([row, scaled >> 4, index]).0.get();
+    // SAFETY: the title's row of views, where its own instruction reads it;
+    // the copy is this thread's alone.
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
-        std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
+        std::ptr::copy_nonoverlapping(first as *const u8, view.cast(), 32);
     }
-    view
+    view as usize
 }
 
 unsafe extern "C" {
