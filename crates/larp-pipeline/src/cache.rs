@@ -1,7 +1,9 @@
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 
@@ -9,27 +11,29 @@ use crate::Converter;
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CacheKey(blake3::Hash);
+struct Key(blake3::Hash);
 
-impl CacheKey {
-    pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+impl Key {
+    /// A change here orphans every entry on the users' disks.
+    fn new(converter: &dyn Converter, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
         h.update(input);
-        CacheKey(h.finalize())
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex().to_string()
+        Key(h.finalize())
     }
 }
 
-/// Content-addressed store under the user's cache directory.
-#[derive(Debug, Clone)]
+/// Conversion results in a folder of the user's, one file each, named by what
+/// they were made from. Processes may share the folder.
+#[derive(Debug)]
 pub struct Cache {
     root: PathBuf,
+    /// What threads of this process are converting now.
+    converting: Mutex<HashSet<Key>>,
+    /// Told whenever one of those ends.
+    ended: Condvar,
 }
 
 impl Cache {
@@ -38,139 +42,120 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache { root, converting: Mutex::default(), ended: Condvar::new() })
     }
 
-    pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+    fn path_for(&self, key: Key) -> PathBuf {
+        let hex = key.0.to_hex();
+        let (dir, name) = hex.split_at(2);
+        // Room for both at once: every lookup comes by here.
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + hex.len() + 2);
+        path.extend([self.root.as_os_str(), dir.as_ref(), name.as_ref()]);
+        path
     }
 
-    /// Returns the cached output for `input`, converting it first if needed.
+    /// The file that holds the converted `input`, converting it first if there
+    /// is none. Of several threads that ask for the same, one converts and the
+    /// others wait for it; if it fails, the next one tries.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
-        let key = CacheKey::new(converter, input);
-        let path = self.path_for(&key);
+        let key = Key::new(converter, input);
+        let path = self.path_for(key);
         let found = path.is_file();
         drop(looking);
         if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+            tracing::trace!(converter = converter.id(), key = %key.0, "cache: hit");
             return Ok(path);
         }
-        // Skip the registry on hits; coalesce only concurrent misses for this path.
-        let flight = Flight::new(&path);
-        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = self.turn(key);
         if path.is_file() {
-            return Ok(path.clone());
+            return Ok(path);
         }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let _zone = larp_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output. A stale
-        // `.tmp-*` leftover from a previously crashed process must not
-        // poison the conversion: retry with a fresh name on AlreadyExists.
-        let tmp;
-        let mut file = loop {
-            let candidate = tempfile_in(dir);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    tmp = candidate;
-                    break file;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            // A concurrent process may have published the same key while we
-            // converted. If the destination now exists, treat it as a hit.
-            if path.is_file() {
-                return Ok(path.clone());
-            }
-        }
-        published?;
-        Ok(path.clone())
-    }
-}
-
-type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
-
-fn flights() -> &'static Mutex<FlightMap> {
-    static FLIGHTS: OnceLock<Mutex<FlightMap>> = OnceLock::new();
-    FLIGHTS.get_or_init(Mutex::default)
-}
-
-struct Flight<'a> {
-    path: &'a Path,
-    lock: Option<Arc<Mutex<()>>>,
-}
-
-impl<'a> Flight<'a> {
-    fn new(path: &'a Path) -> Self {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
-        let lock = match active.get(path) {
-            Some(lock) => Arc::clone(lock),
-            None => Arc::clone(active.entry(path.to_path_buf()).or_default()),
-        };
-        Self {
-            path,
-            lock: Some(lock),
+        match publish(&path, &output) {
+            Ok(()) => Ok(path),
+            // Another process has published the same meanwhile, and keeps the
+            // file from being replaced.
+            Err(_) if path.is_file() => Ok(path),
+            Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
         }
     }
 
-    fn lock(&self) -> &Mutex<()> {
-        self.lock.as_deref().expect("live flight")
+    /// Waits until no other thread converts `key`; none does while the result
+    /// lives.
+    fn turn(&self, key: Key) -> Turn<'_> {
+        let mut converting = self
+            .ended
+            .wait_while(self.converting(), |converting| converting.contains(&key))
+            .unwrap_or_else(PoisonError::into_inner);
+        converting.insert(key);
+        Turn { cache: self, key }
+    }
+
+    fn converting(&self) -> MutexGuard<'_, HashSet<Key>> {
+        self.converting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Drop for Flight<'_> {
+/// A thread's turn to convert a key, over when dropped, also by a panic.
+struct Turn<'a> {
+    cache: &'a Cache,
+    key: Key,
+}
+
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
-        // Release our Arc under the registry lock, otherwise two departing callers
-        // could both see a remaining caller and neither remove the entry.
-        drop(self.lock.take());
-        if active
-            .get(self.path)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
-        {
-            active.remove(self.path);
-        }
+        self.cache.converting().remove(&self.key);
+        self.cache.ended.notify_all();
     }
 }
 
-static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Writes `output` to `path`, under another name until it is whole, so that
+/// no reader finds a part of it.
+fn publish(path: &Path, output: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().expect("an entry lies in a folder of the cache");
+    std::fs::create_dir_all(dir)?;
+    let (tmp, mut file) = loop {
+        let tmp = temporary_in(dir);
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            // Left by a process that died while it wrote.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(output);
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(&tmp, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    published
+}
 
-fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::Ordering;
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
+
+/// A name no other thread or running process gives.
+fn temporary_in(dir: &Path) -> PathBuf {
+    let n = TEMPORARIES.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Barrier, Condvar};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
     struct TestDir(Cache);
 
     impl TestDir {
         fn new() -> Self {
-            let root = tempfile_in(&std::env::temp_dir());
-            std::fs::create_dir(&root).unwrap();
-            Self(Cache { root })
+            Self(Cache::open(temporary_in(&std::env::temp_dir())).unwrap())
         }
     }
 
@@ -219,7 +204,7 @@ mod tests {
         let warm = cache.get_or_convert(&converter, b"test").unwrap();
         assert_eq!(std::fs::read(&warm).unwrap(), b"tset");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(!flights().lock().unwrap().contains_key(&warm));
+        assert!(cache.converting().is_empty());
     }
 
     #[test]
@@ -276,8 +261,7 @@ mod tests {
         #[cfg(windows)]
         let holder_for_closure = Arc::clone(&holder);
         let converter = TestConverter(move |input: &[u8]| {
-            let key = CacheKey::new(&KeyHelper, input);
-            let dest = cache.path_for(&key);
+            let dest = cache.path_for(Key::new(&KeyHelper, input));
             std::fs::create_dir_all(dest.parent().expect("hashed path has a parent")).unwrap();
             std::fs::write(&dest, &published_for_closure).unwrap();
             // Compile-time gate: `std::os::windows` does not exist on other
@@ -304,13 +288,12 @@ mod tests {
         let dir = TestDir::new();
         let cache = &dir.0;
         let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
-        let key = CacheKey::new(&converter, b"stale-tmp");
-        let path = cache.path_for(&key);
+        let path = cache.path_for(Key::new(&converter, b"stale-tmp"));
         let out_dir = path.parent().unwrap();
         std::fs::create_dir_all(out_dir).unwrap();
         // Occupy the next batch of temp names this process would generate so
         // the write path is guaranteed to hit a stale `.tmp-*` file.
-        let base = TMP_COUNTER.load(Ordering::Relaxed);
+        let base = TEMPORARIES.load(Ordering::Relaxed);
         for i in base..base + 64 {
             let stale = out_dir.join(format!(".tmp-{}-{i}", std::process::id()));
             std::fs::write(&stale, b"junk").unwrap();
@@ -332,6 +315,55 @@ mod tests {
         assert!(dir.0.get_or_convert(&converter, b"retry").is_err());
         let path = dir.0.get_or_convert(&converter, b"retry").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
-        assert!(!flights().lock().unwrap().contains_key(&path));
+        assert!(dir.0.converting().is_empty());
+    }
+
+    /// Where an entry lies, taken from the version before this test: another
+    /// place for the same input means that every user's entries are made anew.
+    #[test]
+    fn entries_stay_where_earlier_versions_put_them() {
+        let dir = TestDir::new();
+        let path = dir.0.path_for(Key::new(&KeyHelper, b"an input"));
+        let entry = path.strip_prefix(&dir.0.root).unwrap();
+        assert_eq!(entry, Path::new("44").join("443c2f4c3fa06c09662702a8836d5ab2fe041c64b270416f06d9cde365c3b8"));
+    }
+
+    #[test]
+    fn a_thread_waiting_for_a_conversion_that_panics_converts_itself() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let (started, calls) = (Barrier::new(2), AtomicUsize::new(0));
+        let converter = TestConverter(|input: &[u8]| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                started.wait();
+                std::thread::sleep(Duration::from_millis(50));
+                panic!("the first conversion");
+            }
+            Ok(input.to_vec())
+        });
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| cache.get_or_convert(&converter, b"input"));
+            started.wait();
+            let path = cache.get_or_convert(&converter, b"input").unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"input");
+            assert!(first.join().is_err());
+        });
+        assert!(cache.converting().is_empty());
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_written_is_an_error_that_names_the_file() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let path = cache.path_for(Key::new(&converter, b"input"));
+        // A folder in the entry's place: the rename onto it fails.
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        let error = cache.get_or_convert(&converter, b"input").unwrap_err();
+        assert!(format!("{error:#}").contains(&path.display().to_string()), "{error:#}");
+        // The temporary file is gone, and the entry can be made once it fits.
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(&path).unwrap();
+        assert_eq!(cache.get_or_convert(&converter, b"input").unwrap(), path);
     }
 }

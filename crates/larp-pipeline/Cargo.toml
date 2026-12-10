@@ -1,6 +1,6 @@
 [package]
 name = "larp-pipeline"
-description = "Offline conversion of user-supplied game data into host formats, with a content-addressed cache."
+description = "A content-addressed cache on disk for converted game data: the translated shaders."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
