@@ -13,53 +13,50 @@
 //! loaded from is named for the host ([`super::super::HostShader::half_views`]),
 //! which shows a 16-bit float or signed view there as its unsigned twin.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+use crate::hash::HashSet;
 
 use super::{Fields, Inst, Lower, Operand, Readers, Reg, Role, RootType, Source};
 use crate::ir::{Program, Value};
 
 pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Value) -> bool {
     let mut used = false;
-    let mut seen = HashSet::from([value]);
+    let mut seen = HashSet::from_iter([value]);
     let mut todo = vec![value];
     while let Some(value) = todo.pop() {
-        if let Some(phis) = readers.phis.get(&value) {
-            for &phi_val in phis {
-                if seen.insert(phi_val) {
-                    todo.push(phi_val);
-                }
+        for &phi_val in readers.phis.get(value) {
+            if seen.insert(phi_val) {
+                todo.push(phi_val);
             }
         }
-        if let Some(sites) = readers.insts.get(&value) {
-            let mut prev = None;
-            for &(b, idx) in sites {
-                if prev == Some((b, idx)) {
-                    continue;
-                }
-                prev = Some((b, idx));
-                let i = &p.blocks[b].insts[idx];
-                let operands = crate::ir::operand_reads(p, i);
-                if !i.reads.iter().any(|r| r.1 == value && operands.contains(&r.0)) {
-                    continue;
-                }
-                used = true;
-                let Fields::Valu(v) = &i.fields else {
-                    return false;
-                };
-                match i.name() {
-                    "v_cvt_f32_f16" => {}
-                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                        let whole = v.src.iter().enumerate().any(|(k, op)| {
-                            matches!(*op, Operand::Vector { reg, .. }
-                                if i.reads.iter().any(|r| r.1 == value && r.0 == Reg::V(reg) && operands.contains(&r.0)))
-                                && v.opsel_hi >> k & 1 == 0
-                        });
-                        if whole {
-                            return false;
-                        }
+        let mut prev = None;
+        for &(b, idx) in readers.insts.get(value) {
+            if prev == Some((b, idx)) {
+                continue;
+            }
+            prev = Some((b, idx));
+            let i = &p.blocks[b].insts[idx];
+            let operands = crate::ir::operand_reads(p, i);
+            if !i.reads.iter().any(|r| r.1 == value && operands.contains(&r.0)) {
+                continue;
+            }
+            used = true;
+            let Fields::Valu(v) = &i.fields else {
+                return false;
+            };
+            match i.name() {
+                "v_cvt_f32_f16" => {}
+                "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                    let whole = v.src.iter().enumerate().any(|(k, op)| {
+                        matches!(*op, Operand::Vector { reg, .. }
+                            if i.reads.iter().any(|r| r.1 == value && r.0 == Reg::V(reg) && operands.contains(&r.0)))
+                            && v.opsel_hi >> k & 1 == 0
+                    });
+                    if whole {
+                        return false;
                     }
-                    _ => return false,
                 }
+                _ => return false,
             }
         }
     }
@@ -135,9 +132,10 @@ impl<'a> Lower<'a> {
     /// and so is every place of a table the program also picks from at run
     /// time: what the program makes of such a view is not halves alone.
     pub(super) fn places_read_as_halves(&self) -> BTreeSet<(u8, u32)> {
+        let _t = crate::times::at("lower: halves");
         let mut halves = BTreeSet::new();
         let mut other = BTreeSet::new();
-        let mut picked = HashSet::new();
+        let mut picked = HashSet::default();
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
                 continue;
@@ -190,7 +188,7 @@ mod tests {
     use super::super::computed_with_readers;
 
     fn old_read_only_as_halves(p: &Program, value: Value) -> bool {
-        let (mut used, mut seen, mut todo) = (false, HashSet::from([value]), vec![value]);
+        let (mut used, mut seen, mut todo) = (false, HashSet::from_iter([value]), vec![value]);
         while let Some(value) = todo.pop() {
             for b in &p.blocks {
                 for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {

@@ -17,6 +17,7 @@
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
+use crate::hash::PerValue;
 
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
@@ -159,6 +160,24 @@ impl Inst {
     }
 }
 
+impl Program {
+    /// The instruction that makes each value, as (block, instruction).
+    pub(crate) fn made(&self) -> PerValue<(usize, usize)> {
+        let insts = self.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst))
+        });
+        insts.flat_map(|(site, inst)| inst.writes.iter().map(move |w| (w.1, site))).collect()
+    }
+
+    /// The phi that makes each value, as (block, phi).
+    pub(crate) fn joins(&self) -> PerValue<(usize, usize)> {
+        let blocks = self.blocks.iter().enumerate();
+        blocks
+            .flat_map(|(b, block)| block.phis.iter().enumerate().map(move |(i, phi)| (phi.value, (b, i))))
+            .collect()
+    }
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
@@ -184,6 +203,7 @@ pub(crate) fn build_on(
     vgprs: u16,
     host_wave32: bool,
 ) -> Result<Program, ShaderError> {
+        let _t = crate::times::at("IR: build");
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -318,6 +338,7 @@ fn unspill(
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
+        let _t = crate::times::at("IR: parked scalars");
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
@@ -896,6 +917,7 @@ fn site_pairs(
 
 /// Rename register reads and writes after changing edges in a reducible graph.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
+        let _t = crate::times::at("IR: rename");
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -1059,6 +1081,7 @@ pub(crate) fn thread_edges(
 /// That one has no mark: the instruction goes, as it did before the marks.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
+        let _t = crate::times::at("forms: without early-outs");
     let which = (0..p.blocks.len())
         .filter_map(|b| Some((b, early_out_continuation(p, b)?)))
         .collect();
@@ -1154,11 +1177,10 @@ pub(crate) fn stall_guard_off() -> bool {
 /// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
 /// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::scoped(&STILL_WIDE, false, || {
+        let r = crate::scoped(&STALL_GUARD_OFF, true, f);
+        (r, STILL_WIDE.get())
+    })
 }
 
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
@@ -1168,10 +1190,7 @@ pub(crate) fn note_still_wide() {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::scoped(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -1443,15 +1462,16 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+        let _t = crate::times::at("forms: without skips");
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: crate::hash::HashMap<Value, Value> = Default::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: crate::hash::HashSet<Value> = Default::default();
+    let idle = |inst: &Inst, live: &crate::hash::HashSet<Value>| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -1501,7 +1521,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
+        use std::collections::{BTreeMap, BTreeSet};
+        use crate::hash::HashSet;
         type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
         type State = (usize, usize, Facts);
         let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
@@ -1606,7 +1627,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         };
         let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
+            let mut seen: HashSet<State> = HashSet::default();
             let mut work = vec![start];
             let mut budget = 20_000u32;
             while let Some(start) = work.pop() {
@@ -1641,8 +1662,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             false
         };
         let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
+            let mut visiting = HashSet::default();
+            let mut finished = HashSet::default();
             let mut work = vec![(false, start)];
             let mut budget = 20_000u32;
             while let Some((leaving, state)) = work.pop() {
@@ -1792,7 +1813,7 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
 }
 
 /// The value `v` is a copy of, followed to the end of `copy`'s chains.
-fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value {
+fn follow(copy: &crate::hash::HashMap<Value, Value>, mut v: Value) -> Value {
     while let Some(&c) = copy.get(&v) {
         v = c;
     }
@@ -1801,7 +1822,7 @@ fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value
 
 /// The one value every argument of the scalar `phi` comes to (the phi's own value left
 /// aside, as a loop's back edge brings it), if there is one.
-fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> Option<Value> {
+fn single_source(copy: &crate::hash::HashMap<Value, Value>, phi: &Phi) -> Option<Value> {
     let mut one = None;
     for x in phi
         .args
@@ -1821,7 +1842,7 @@ fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> O
 /// is a copy of that value. A phi that merges a real change is not. Repeats until no phi is
 /// added, for a phi may pass through the ones before it. Ported from our VIctory commit 077f9da
 /// (Bruno Magalhães).
-fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Value>) {
+fn copy_through_phis(p: &Program, copy: &mut crate::hash::HashMap<Value, Value>) {
     let mut added = true;
     while added {
         added = false;
@@ -2018,6 +2039,7 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
 /// reaches in the loop before the header. The copies run the same
 /// instructions, so behaviour is unchanged.
 fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
+        let _t = crate::times::at("IR: irreducible");
     let limit = 4 * blocks.len() + 64;
     loop {
         let order = reverse_postorder(blocks);
@@ -2138,6 +2160,7 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
 
 /// Registers live into and out of each block.
 fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
+        let _t = crate::times::at("IR: liveness");
     let empty = [0; REGS.div_ceil(64)];
     let mut uses = vec![empty; blocks.len()];
     let mut defs = vec![empty; blocks.len()];
@@ -2181,6 +2204,7 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 /// Phis are placed for every live register at every join; those whose
 /// arguments are all one value (or the phi itself) are replaced by it.
 fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
+        let _t = crate::times::at("IR: trivial phis");
     let mut replaced: Vec<Value> = (0..values).map(Value).collect();
     let find = |replaced: &[Value], mut v: Value| {
         while replaced[v.0 as usize] != v {

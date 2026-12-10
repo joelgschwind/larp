@@ -67,6 +67,7 @@ pub(crate) use plan::note;
 /// [`TABLE`] and every check passes; non-listed programs return `None` before
 /// entering [`plan`].
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+        let _t = crate::times::at("ray-query sites");
     if !listed(super::by_hash::hash(c)) {
         return None;
     }

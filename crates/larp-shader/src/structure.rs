@@ -24,8 +24,7 @@
 //! lane's condition for leaving is that no lane of its quad is live
 //! ([`Atom::QuadLive`]), not that its own bit is clear.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use crate::hash::{HashMap, HashSet, PerValue};
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
@@ -102,40 +101,8 @@ pub struct Bools {
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
-    ids: Map<Atom, u32>,
+    ids: HashMap<Atom, u32>,
     overflow: bool,
-}
-
-/// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
-
-/// FxHash's multiply-rotate step.
-#[derive(Default)]
-struct Fx(u64);
-
-impl Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
 }
 
 const TERMINAL: u32 = u32::MAX;
@@ -149,7 +116,7 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Set<Box<[u32]>>,
+    none: HashSet<Box<[u32]>>,
 }
 
 /// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
@@ -203,7 +170,7 @@ impl Bools {
             memo_stored: 0,
             atoms: Vec::new(),
             born: Vec::new(),
-            ids: Map::default(),
+            ids: HashMap::default(),
             overflow: false,
         }
     }
@@ -248,7 +215,7 @@ impl Bools {
     /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
-    fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn import(&mut self, other: &Bools, x: Bool, memo: &mut HashMap<Bool, Bool>) -> Bool {
         if x == Bool::TRUE || x == Bool::FALSE {
             return x;
         }
@@ -280,8 +247,8 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let mut seen: Set<Bool> = Set::default();
-        let mut have: Set<u32> = Set::default();
+        let mut seen: HashSet<Bool> = HashSet::default();
+        let mut have: HashSet<u32> = HashSet::default();
         let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
@@ -522,7 +489,7 @@ impl Bools {
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
-    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn forget(&mut self, b: Bool, from: usize, memo: &mut HashMap<Bool, Bool>) -> Bool {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
@@ -541,7 +508,7 @@ impl Bools {
         r
     }
 
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut HashMap<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -576,15 +543,15 @@ impl Bools {
         if v == TERMINAL {
             return b;
         }
-        let hi = self.restrict(b, v, true, &mut Map::default());
-        let lo = self.restrict(b, v, false, &mut Map::default());
+        let hi = self.restrict(b, v, true, &mut HashMap::default());
+        let lo = self.restrict(b, v, false, &mut HashMap::default());
         self.ite(f, hi, lo)
     }
 
     /// `b` with every atom born at a reverse-postorder index for which `gone` holds
     /// existentially quantified: what still holds for some value of those atoms.
     pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
-        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut HashMap<Bool, Bool>) -> Bool {
             let (v, lo, hi) = s.nodes[b.0 as usize];
             if v == TERMINAL {
                 return b;
@@ -598,12 +565,12 @@ impl Bools {
             memo.insert(b, r);
             r
         }
-        go(self, b, gone, &mut Map::default())
+        go(self, b, gone, &mut HashMap::default())
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        let mut memo: Map<Bool, Bool> = Map::default();
+        let mut memo: HashMap<Bool, Bool> = HashMap::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
@@ -635,10 +602,10 @@ impl Bools {
 pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
-    from: Map<Bool, Bool>,
+    from: HashMap<Bool, Bool>,
     /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
-    back: Option<(Bools, Map<Bool, Bool>)>,
+    back: Option<(Bools, HashMap<Bool, Bool>)>,
 }
 
 impl Reordered {
@@ -646,7 +613,7 @@ impl Reordered {
     pub(crate) fn new(of: &Bools) -> Self {
         Reordered {
             b: of.reversed(),
-            from: Map::default(),
+            from: HashMap::default(),
             back: None,
         }
     }
@@ -659,7 +626,7 @@ impl Reordered {
             return None;
         }
         if cfg!(feature = "diagnostics") {
-            let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Map::default()));
+            let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), HashMap::default()));
             let again = back.import(&self.b, r, memo);
             // (a copy too full to finish proves nothing either way)
             assert!(
@@ -708,7 +675,7 @@ pub struct Structured {
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
-    paired_masks: Map<Key, Bool>,
+    paired_masks: HashMap<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -760,7 +727,8 @@ impl Structured {
 /// live lane. The quad reads (`ds_swizzle` and DPP quad permutations, derivatives) after
 /// it take those lanes' values.
 pub fn live_quad_sources(program: &Program) -> HashSet<Value> {
-    let mut sources = HashSet::new();
+        let _t = crate::times::at("structure: live quads");
+    let mut sources = HashSet::default();
     for inst in program.blocks.iter().flat_map(|b| &b.insts) {
         if inst.name().starts_with("s_wqm_b") {
             sources.extend(inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1));
@@ -778,15 +746,12 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::scoped(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    structure_wide(program, &HashSet::default())
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -798,6 +763,7 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+        let _t = crate::times::at("structure: rest");
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
@@ -814,6 +780,8 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
+            crate::times::count("structure: nodes", l.b.nodes.len());
+            crate::times::count("structure: variables", l.b.atoms.len());
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
@@ -834,9 +802,9 @@ struct Lanes<'a> {
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
     /// Block and instruction index writing each value.
-    defs: Map<Value, (usize, usize)>,
+    defs: PerValue<(usize, usize)>,
     /// Block and index of each phi value.
-    phis: Map<Value, (usize, usize)>,
+    phis: PerValue<(usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
@@ -844,15 +812,15 @@ struct Lanes<'a> {
     derived_phis: HashSet<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
-    masks: Map<Key, Bool>,
+    masks: HashMap<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
-    other: Map<Key, Bool>,
+    other: HashMap<Key, Bool>,
     /// Pairs read as masks that `mask` does not see: carry-ins, and pairs
     /// joins take over back edges.
     seen: Vec<Key>,
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
-    scc_lane: Map<Value, Bool>,
+    scc_lane: HashMap<Value, Bool>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// [`Atom::Phi`] joins created in the current pass, resolved in
@@ -879,7 +847,7 @@ struct Lanes<'a> {
     /// [`live_quad_sources`]; empty inside [`without_live_quads`].
     quad_sources: HashSet<Value>,
     /// For branches: SCC of a kill ([`Atom::QuadLive`]), in place of [`Self::scc_lane`]'s.
-    scc_quad: Map<Value, Bool>,
+    scc_quad: HashMap<Value, Bool>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -923,18 +891,9 @@ impl<'a> Lanes<'a> {
         }
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (Map::default(), Map::default());
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
-            }
-            for (i, phi) in block.phis.iter().enumerate() {
-                phis.insert(phi.value, (b, i));
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, v) in &inst.writes {
-                    defs.insert(v, (b, i));
-                }
             }
         }
         Ok(Lanes {
@@ -942,28 +901,28 @@ impl<'a> Lanes<'a> {
             order,
             index,
             incoming,
-            defs,
-            phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            defs: p.made(),
+            phis: p.joins(),
+            unresolved: HashSet::default(),
+            derived_phis: HashSet::default(),
             b: Bools::new(),
-            masks: Map::default(),
-            other: Map::default(),
+            masks: HashMap::default(),
+            other: HashMap::default(),
             seen: Vec::new(),
-            scc_lane: Map::default(),
+            scc_lane: HashMap::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: HashSet::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
-            wide: HashSet::new(),
+            active: HashSet::default(),
+            wide: HashSet::default(),
             wide_bits: vec![false; blocks.len()],
-            scc_every: HashSet::new(),
+            scc_every: HashSet::default(),
             wave_any: vec![None; blocks.len()],
             left: vec![None; blocks.len()],
-            quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::new() },
-            scc_quad: Map::default(),
+            quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::default() },
+            scc_quad: HashMap::default(),
         })
     }
 
@@ -988,6 +947,7 @@ impl<'a> Lanes<'a> {
     /// Lane masks, branch conditions and forward-edge knowledge, block by
     /// block in reverse postorder; returns EXEC at each instruction reading it.
     fn masks_in_order(&mut self) -> Vec<Vec<Option<Bool>>> {
+        let _t = crate::times::at("structure: masks");
         let p = self.p;
         let input = |reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
         if let Some(lo) = input(Reg::S(EXEC)) {
@@ -1068,9 +1028,10 @@ impl<'a> Lanes<'a> {
     /// Joins whose constant fails on some edge, and joins that need another
     /// pass because a later edge turned out to derive from EXEC or VALU.
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
+        let _t = crate::times::at("structure: check joins");
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = HashSet::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -1127,8 +1088,9 @@ impl<'a> Lanes<'a> {
         execs: &[Vec<Option<Bool>>],
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
+        let _t = crate::times::at("structure: finish");
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks = HashMap::with_capacity_and_hasher(phi_joins.len(), Default::default());
         // (per joined mask: its block, and what each edge brings where the edge is taken;
         // only where a stripped form left a branch out)
         let sites = crate::ir::left(self.p);
@@ -1156,7 +1118,7 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
-        let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
+        let mut gcache: HashMap<(Bool, Bool), Option<Bool>> = HashMap::default();
         let guards = blocks
             .iter()
             .enumerate()
@@ -1182,7 +1144,7 @@ impl<'a> Lanes<'a> {
                     .collect()
             })
             .collect();
-        let mut when_cache: Map<(Bool, Bool), Bool> = Map::default();
+        let mut when_cache: HashMap<(Bool, Bool), Bool> = HashMap::default();
         let exits = blocks
             .iter()
             .enumerate()
@@ -1210,7 +1172,7 @@ impl<'a> Lanes<'a> {
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63. Not where the low dword holds a number: see
         // the shortcut in `mask`.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (HashMap::default(), HashSet::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
@@ -1219,9 +1181,9 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
-        let mut left = HashMap::new();
-        let mut revived = HashSet::new();
-        let mut leaks = HashSet::new();
+        let mut left = HashMap::default();
+        let mut revived = HashSet::default();
+        let mut leaks = HashSet::default();
         for site in &sites {
             let Some(gone) = self.left[site.block] else { continue };
             let stayed = self.b.not(gone);
@@ -1308,7 +1270,7 @@ impl<'a> Lanes<'a> {
                 .filter(|(lo, hi)| lo != hi)
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
-            paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
+            paired_masks: if self.p.wave64 { self.masks } else { HashMap::default() },
             active: self.active,
             wide: self.wide,
             wave_any: self.wave_any,
@@ -1834,6 +1796,7 @@ impl<'a> Lanes<'a> {
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
+        let _t = crate::times::at("structure: paths");
         let n = self.p.blocks.len();
         let mut cond = vec![Bool::FALSE; n];
         let mut changed_at = vec![0u32; n];
@@ -1843,8 +1806,8 @@ impl<'a> Lanes<'a> {
             cond[entry] = Bool::TRUE;
             changed_at[entry] = stamp;
         }
-        let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
-        let mut forget_memo: Map<Bool, Bool> = Map::default();
+        let mut forget_cache: HashMap<(Bool, usize), Bool> = HashMap::default();
+        let mut forget_memo: HashMap<Bool, Bool> = HashMap::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -1930,8 +1893,8 @@ mod tests {
         fn new() -> Self {
             Reference {
                 nodes: vec![(TERMINAL, 0, 0), (TERMINAL, 1, 1)],
-                unique: HashMap::new(),
-                memo: HashMap::new(),
+                unique: HashMap::default(),
+                memo: HashMap::default(),
             }
         }
 

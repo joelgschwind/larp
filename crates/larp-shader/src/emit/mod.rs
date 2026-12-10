@@ -136,7 +136,9 @@ pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
 /// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
+/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`], which stands for the
+/// stage's own limit (128 in a pixel program, 256 in a vertex or mesh program,
+/// 4,096 in a compute program).
 ///
 /// With the `diagnostics` feature, `LARP_SHADER_LOOP_LIMIT` (decimal or
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
@@ -326,15 +328,24 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+///
+/// A shader that makes the translator panic is refused like one it does not support
+/// ([`ShaderError::Failed`]): the title calls this from its own threads and from the
+/// pipeline workers, which have to go on.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
+    crate::caught(|| translate_container(container))
+}
+
+fn translate_container(container: &[u8]) -> Result<HostShader, ShaderError> {
+        let _t = crate::times::at("translate: rest");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+        match crate::caught(|| translate_built(&c, &native, &q)) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
@@ -471,7 +482,7 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
     }
     let Ok(p) = crate::spill::build(&native) else { return 0 };
     let sources = structure::live_quad_sources(&p);
-    let read: std::collections::HashSet<_> = p
+    let read: crate::hash::HashSet<_> = p
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
@@ -538,6 +549,7 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+        let _t = crate::times::at("forms: rest");
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
@@ -557,6 +569,7 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            crate::times::form(line!());
             return local.map(|(shader, _)| shader);
         }
     }
@@ -581,6 +594,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
+                crate::times::form(line!());
                 return paired.map(|(shader, _)| shader);
             }
         }
@@ -611,6 +625,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -622,16 +637,16 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
+        for (p, st, io, res) in forms.iter().flatten() {
+            let again = emit_program(c, native, p, st, io, res);
+            if done(&again) {
+                crate::times::form(line!());
+                return again.map(|(shader, _)| shader);
             }
         }
         // The form with every skip left out that the code after it cannot see
@@ -649,6 +664,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
+                        crate::times::form(line!());
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -660,6 +676,7 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
+                        crate::times::form(line!());
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -677,6 +694,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    crate::times::form(line!());
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -686,6 +704,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        crate::times::form(line!());
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -693,16 +712,16 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                if done(&local) {
+                    crate::times::form(line!());
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+                crate::times::form(line!());
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -727,6 +746,7 @@ fn emit_forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, native, base, false, first);
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -842,6 +862,7 @@ fn widen_with(
     initial_wide: Vec<usize>,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+        let _t = crate::times::at("forms: widen");
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -852,7 +873,7 @@ fn widen_with(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
-    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
+    let mut wide: crate::hash::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
@@ -949,7 +970,7 @@ fn corner_index_mask() -> u32 {
 /// threads).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
-    let wide: std::collections::HashSet<usize> =
+    let wide: crate::hash::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
@@ -969,6 +990,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+        let _t = crate::times::at("emit program: rest");
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1087,7 +1109,7 @@ fn emit_program(
 fn psv_interps(
     d: &[u8],
     inputs: bool,
-) -> Option<std::collections::HashMap<(bool, u32, u8, u8), u8>> {
+) -> Option<crate::hash::HashMap<(bool, u32, u8, u8), u8>> {
     use crate::dxbc::u32_at;
     let info_sz = u32_at(d, 0).ok()? as usize;
     if info_sz < 36 || 4 + info_sz > d.len() {
@@ -1107,7 +1129,7 @@ fn psv_interps(
     let idx_cnt = u32_at(d, pos).ok()? as usize;
     pos = pos.checked_add(4)?.checked_add(idx_cnt.checked_mul(4)?)?;
     if pos >= d.len() {
-        return Some(std::collections::HashMap::new());
+        return Some(crate::hash::HashMap::default());
     }
     let el_sz = u32_at(d, pos).ok()? as usize;
     pos += 4;
@@ -1119,7 +1141,7 @@ fn psv_interps(
     if pos.checked_add(end.checked_mul(el_sz)?)? > d.len() {
         return None;
     }
-    let mut out = std::collections::HashMap::with_capacity(count);
+    let mut out = crate::hash::HashMap::with_capacity_and_hasher(count, Default::default());
     for k in start..end {
         let e = &d[pos + k * el_sz..pos + (k + 1) * el_sz];
         let alloc = e[10] >> 6 & 1 != 0;

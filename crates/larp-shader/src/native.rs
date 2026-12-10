@@ -414,6 +414,7 @@ pub struct UsedResource {
 
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+        let _t = crate::times::at("unpack the container");
     let _zone = larp_tracy::zone!("shader: decode");
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());

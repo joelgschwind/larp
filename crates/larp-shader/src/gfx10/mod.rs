@@ -65,6 +65,7 @@ impl Instruction {
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
+        let _t = crate::times::at("decode instructions");
     walk_code(code, |_, _| false)
 }
 

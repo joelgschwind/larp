@@ -43,10 +43,11 @@
 use std::hash::{Hash, Hasher};
 
 use super::{
-    Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
-    V, for_each_operand, pred, successors,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::hash::{FxHasher, HashMap};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -123,53 +124,53 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                 && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
             let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
-            h.add(0);
-            h.add(u64::from(*op as u8));
+            h.write_u64(0);
+            h.write_u64(u64::from(*op as u8));
             a.hash(&mut h);
             b.hash(&mut h);
         }
         Op::Cast(op, v) => {
-            h.add(1);
-            h.add(u64::from(*op as u8));
-            h.add(u64::from(inst.ty.0));
+            h.write_u64(1);
+            h.write_u64(u64::from(*op as u8));
+            h.write_u64(u64::from(inst.ty.0));
             v.hash(&mut h);
         }
         Op::Cmp(p, a, b) => {
-            h.add(2);
-            h.add(u64::from(*p));
+            h.write_u64(2);
+            h.write_u64(u64::from(*p));
             a.hash(&mut h);
             b.hash(&mut h);
         }
         Op::Select(c, t, f) => {
-            h.add(3);
+            h.write_u64(3);
             c.hash(&mut h);
             t.hash(&mut h);
             f.hash(&mut h);
         }
         Op::Extract(a, n) => {
-            h.add(4);
+            h.write_u64(4);
             a.hash(&mut h);
-            h.add(u64::from(*n));
+            h.write_u64(u64::from(*n));
         }
         Op::Call(f, args) => {
-            h.add(5);
-            h.add(u64::from(*f));
-            h.add(args.len() as u64);
+            h.write_u64(5);
+            h.write_u64(u64::from(*f));
+            h.write_u64(args.len() as u64);
             for a in args {
                 a.hash(&mut h);
             }
         }
         Op::Gep(ty, p, idx) => {
-            h.add(6);
-            h.add(u64::from(ty.0));
+            h.write_u64(6);
+            h.write_u64(u64::from(ty.0));
             p.hash(&mut h);
-            h.add(idx.len() as u64);
+            h.write_u64(idx.len() as u64);
             for x in idx {
                 x.hash(&mut h);
             }
         }
         Op::Load(p) => {
-            h.add(7);
+            h.write_u64(7);
             p.hash(&mut h);
         }
         _ => return None,
@@ -357,7 +358,7 @@ fn opposite(p: u8) -> u8 {
 struct Facts {
     bits: Vec<u8>,
     bits_undo: Vec<u32>,
-    compares: FxHashMap<(u8, V, V), bool>,
+    compares: HashMap<(u8, V, V), bool>,
     compares_undo: Vec<(u8, V, V)>,
 }
 
@@ -366,7 +367,7 @@ impl Facts {
         Self {
             bits: vec![0; num_insts],
             bits_undo: Vec::new(),
-            compares: FxHashMap::default(),
+            compares: HashMap::default(),
             compares_undo: Vec::new(),
         }
     }
@@ -457,6 +458,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let _t = crate::times::at("clean-up: rest");
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -529,6 +531,7 @@ impl Module {
     }
 
     fn dominator_tree(&self) -> Tree {
+        let _t = crate::times::at("clean-up: dominators");
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1054,6 +1057,7 @@ impl Module {
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+        let _t = crate::times::at("clean-up: merge");
         if self.blocks.is_empty() {
             return false;
         }
@@ -1104,7 +1108,7 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
-        let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -1276,6 +1280,7 @@ impl Module {
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
     fn prune(&mut self) -> bool {
+        let _t = crate::times::at("clean-up: prune");
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
@@ -1318,6 +1323,7 @@ impl Module {
     /// trampolines into phi-free targets, and coalescing single-predecessor
     /// unconditional chains (`a: Br(b)` into `a`).
     fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
+        let _t = crate::times::at("clean-up: blocks");
         let n = self.blocks.len();
         if n <= 1 {
             return false;
@@ -1734,6 +1740,7 @@ impl Module {
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        let _t = crate::times::at("clean-up: dead");
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1779,6 +1786,7 @@ impl Module {
     /// `bitcast f32 <-> i32` (or constant float bit patterns / peer candidates)
     /// directly to `f32`, eliminating loop-edge bitcasts.
     fn retype_float_phis(&mut self) -> bool {
+        let _t = crate::times::at("clean-up: float phis");
         let Some(i32t) = self
             .types
             .iter()
@@ -1813,9 +1821,9 @@ impl Module {
             return false;
         }
 
-        let mut non_phi_users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        let mut phi_consumers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        let mut phi_inputs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut non_phi_users: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut phi_consumers: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut phi_inputs: HashMap<u32, Vec<u32>> = HashMap::default();
         for blk in &self.blocks {
             for &p in &blk.phis {
                 if let Op::Phi(inc) = &self.insts[p as usize].op {
@@ -2001,6 +2009,7 @@ impl Module {
 
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
+        let _t = crate::times::at("clean-up: usage");
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
@@ -2179,7 +2188,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::hash::HashMap;
 
     use super::*;
 
@@ -2251,7 +2260,7 @@ mod tests {
         }
 
         let mut set = InstSet::default();
-        let mut ref_map: HashMap<RefKey, V> = HashMap::new();
+        let mut ref_map: HashMap<RefKey, V> = HashMap::default();
         let mut active: Vec<(u64, u32, RefKey)> = Vec::new();
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {

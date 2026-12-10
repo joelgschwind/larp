@@ -125,6 +125,7 @@ fn key(c: &Container) -> Option<u64> {
 
 /// The rules of the program in `c`.
 pub(super) fn rules(c: &Container) -> Rules {
+        let _t = crate::times::at("by hash");
     let Some(key) = key(c) else {
         return Rules::default();
     };
@@ -349,6 +350,7 @@ pub(super) struct Lowering {
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
+        let _t = crate::times::at("by hash");
     lowering_of(hash(c))
 }
 
@@ -418,6 +420,7 @@ pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
+        let _t = crate::times::at("by hash");
     stripped_gone_of(hash(c))
 }
 
@@ -427,6 +430,7 @@ fn stripped_gone_of(h: u64) -> bool {
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
+        let _t = crate::times::at("by hash");
     let h = blake3::hash(c.raw);
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
@@ -773,7 +777,7 @@ mod tests {
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::hash::HashSet::default();
             let twice: Vec<String> = table
                 .iter()
                 .filter(|&&h| !seen.insert(h))

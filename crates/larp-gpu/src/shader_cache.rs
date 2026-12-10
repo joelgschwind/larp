@@ -7,15 +7,16 @@
 //! through a rebuild, and a rule by hash edited, added or removed translates
 //! again only the programs it applies to. Entries go through
 //! `larp-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! atomically; an entry that does not read back is translated again, and a
+//! translation that cannot be written is used all the same.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
@@ -131,12 +132,14 @@ fn translation(
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
-    ran: AtomicBool,
+    /// The translation, if this lookup made one: nothing needs to read it
+    /// back, and it is there when the entry could not be written.
+    made: Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -148,10 +151,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let entry = encode(&shader);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(entry)
     }
 }
 
@@ -180,31 +184,49 @@ fn cached(
     let converter = Translate {
         id,
         translate,
-        ran: AtomicBool::new(false),
+        made: Mutex::new(None),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let entry = cache.get_or_convert(&converter, &input);
+        let made = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(shader) = made {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            match entry {
+                Ok(path) => tracing::trace!(path = %path.display(), "shader cache: translated and cached"),
+                Err(e) => not_written(&e),
+            }
+            return Ok(shader);
+        }
+        let path = entry.map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
+    // An entry that can be neither read nor removed.
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// Says once that translations are not kept: the reason (a full disk, a
+/// folder without write access) is the same for the next ones.
+fn not_written(error: &anyhow::Error) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        tracing::debug!(error = %format!("{error:#}"), "shader cache: entry not written");
+    } else {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "shader cache: a translation could not be written, it is used but made again in the next run"
+        );
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -468,6 +490,83 @@ fn page_boundary_shader_cache_replays_dispatch() {
 }
 
 #[cfg(test)]
+fn stub(tag: u8) -> HostShader {
+    HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_translation_that_cannot_be_written_is_used() {
+    let dir = std::env::temp_dir().join(format!("larp-shader-unwritable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = Cache::open(&dir).expect("open cache");
+    // The folder goes, and a file takes its place: no entry can be written.
+    std::fs::remove_dir(&dir).expect("remove the empty cache");
+    std::fs::write(&dir, b"").expect("put a file there");
+    let made = cached(&cache, "shader.dxil", &[0; 32], true, false, &[0; 32], b"container", |_| Ok(stub(7)));
+    // A shader that does not translate stays an error, with its reason.
+    let refused = cached(&cache, "shader.dxil", &[0; 32], true, false, &[0; 32], b"container", |_| {
+        Err("not supported".to_owned())
+    });
+    std::fs::remove_file(&dir).expect("remove the file");
+    assert_eq!(made, Ok(stub(7)));
+    assert!(refused.unwrap_err().contains("not supported"));
+}
+
+/// What a run uses after translating is the translation itself, later runs
+/// read the entry: both have to be the same.
+#[cfg(test)]
+#[test]
+fn an_entry_reads_back_as_it_was_written() {
+    let shader = HostShader {
+        user_data: vec![UserData { index: 1, slot: 2, root: RootType::Other(3), dword: 4 }],
+        samplers: vec![[5, 6, 7, 8]],
+        static_samplers: vec![StaticSampler {
+            filter: 1,
+            address: [2, 3, 4],
+            mip_lod_bias: -0.5,
+            max_anisotropy: 16,
+            comparison: 5,
+            border: 6,
+            min_lod: 0.25,
+            max_lod: 12.0,
+        }],
+        root_cbvs: vec![1],
+        root_srvs: vec![2, 3],
+        root_uavs: vec![4, 5, 6],
+        root_indexed_views: vec![RootIndexedView {
+            table_slot: 1,
+            constant_slot: 2,
+            constant_dword: 3,
+            byte_offset: 4,
+            shift: 5,
+        }],
+        half_views: vec![(7, 8)],
+        half_accesses: 9,
+        lds_meetings: [10, 11],
+        constant_reads: vec![(12, 13, 14, 15)],
+        slot_views: vec![(16, 17)],
+        ..stub(1)
+    };
+    assert_eq!(decode(&encode(&shader)), Some(shader));
+}
+
+#[cfg(test)]
 #[test]
 fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     use std::sync::atomic::AtomicUsize;
@@ -478,25 +577,6 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
     let cache = Cache::open(&dir).expect("open scoped cache");
-
-    let stub = |tag: u8| -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        }
-    };
 
     let build_digest = [0xAAu8; 32];
     let containers: [&[u8]; 4] = [
