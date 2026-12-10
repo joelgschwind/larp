@@ -329,3 +329,44 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{By, SUBRENDER};
+
+    /// The tables are moved whole, so each has to hold what the build keeps in
+    /// it, and none may share bytes with another.
+    #[test]
+    fn each_table_holds_its_rows_and_lies_apart() {
+        for t in SUBRENDER.tables {
+            let elements = match t.by {
+                By::Slot => 6,
+                By::Worker | By::Thread | By::Rank => 5,
+            };
+            for &row in t.rows {
+                assert!(row + elements * t.stride <= t.len, "{:#x}, row {row:#x}", t.rva);
+            }
+            assert!(t.fix.iter().all(|at| at + 8 <= t.stride), "{:#x}", t.rva);
+            assert!(t.sites > 0 || !t.extra.is_empty() || !t.fields.is_empty(), "{:#x}", t.rva);
+        }
+        let mut spans: Vec<_> = SUBRENDER.tables.iter().map(|t| (t.rva, t.rva + t.len)).collect();
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "{pair:x?}");
+        }
+    }
+
+    /// Threads are added at index bytes that share no element: rows of five
+    /// and six elements lie back to back.
+    #[test]
+    fn added_threads_share_no_element() {
+        let added = SUBRENDER.added;
+        // The contexts' mask is a byte, five bits of it the build's.
+        assert!(added.windows(2).all(|pair| pair[0] < pair[1]) && added[0] > 5);
+        for (i, a) in added.iter().enumerate() {
+            for b in &added[i + 1..] {
+                assert!(![5, 6, 7, 10, 12, 14].contains(&(b - a)), "{a} and {b}");
+            }
+        }
+    }
+}

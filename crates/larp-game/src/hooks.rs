@@ -210,12 +210,12 @@ pub struct WcHeapWrites {
     ///   writes or locks them after their creation; shaders write them and
     ///   read them;
     /// - `gbuf_rtobj_create_instance_rings_q(object)`, the ray-tracing
-    ///   scene object's instance rings (+104[i], `gbuf_ring_create_rw_q`):
+    ///   scene object's instance rings (`+104[i]`, `gbuf_ring_create_rw_q`):
     ///   the CPU writes whole instance descriptions under the ring lock in
     ///   `rt_MakeBvhRecord_Prebuild`, then in the same `rt_scene_fill` the
     ///   top-level build reads them and `instance_rotation_fixup` rewrites
     ///   them in place, which the frame's resolve programs read; no CPU code
-    ///   reads them. It also makes each object's u16 index rings (+120[i],
+    ///   reads them. It also makes each object's u16 index rings (`+120[i]`,
     ///   bind 8), which are not taken;
     /// - `gbuf_ring_create_rw_uav3_q(ring, count, stride)`, one ring of three
     ///   members, bind 0x88, per call; its only callers make ring
@@ -929,7 +929,7 @@ pub struct HeapEvents {
     /// `sub_144EE0570(geometry, record, ..)` (six arguments): writes one
     /// 116-byte ray-tracing hit record at `record`; `*geometry` is the
     /// material, and the record's dword at `hit_table_at` is not 0 when it
-    /// names the material's texture-index table (H[n], which it stamps).
+    /// names the material's texture-index table (`H[n]`, which it stamps).
     /// Detoured in diagnostics builds only (`larp_gpu` `tableslots`).
     pub hit_record: Function,
     pub hit_table_at: usize,
@@ -1104,8 +1104,8 @@ pub struct TransientPages {
 
 /// A material's constant instances in the matcb pool. P = *material,
 /// S = *P; the handles H at `handles_at` in the material (16 bytes each,
-/// `{ptr, stamp}`; 0 none): block i at H[i], the texture-index table at
-/// H[n] when the table has slots.
+/// `{ptr, stamp}`; 0 none): block i at `H[i]`, the texture-index table at
+/// `H[n]` when the table has slots.
 #[derive(Debug, Clone, Copy)]
 pub struct MaterialInstances {
     pub handles_at: usize,
@@ -1389,7 +1389,7 @@ pub struct Hooks {
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
-    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    blake3: crate::SERIES_1_0_2_1,
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
@@ -2179,7 +2179,7 @@ mod tests {
             let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
             assert_eq!(next + rel, p.tail as i64);
         }
-        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+        let p = hooks(crate::SERIES_1_0_2_1)
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
@@ -2200,7 +2200,7 @@ mod tests {
             );
             assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
         }
-        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+        let s = hooks(crate::SERIES_1_0_2_1)
             .and_then(|h| h.spatial_audio_init)
             .expect("1.0.2.1 spatial_audio_init entry");
         assert_eq!(s.init.rva, 0x1E7_F580);

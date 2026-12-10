@@ -112,12 +112,78 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
 
 /// The printable name that ends at `nul` and follows its length byte.
 fn name_before(file: &[u8], nul: usize) -> Option<&str> {
-    let run = file[..nul]
+    // The length is a byte, so no name starts further back.
+    let first = nul.saturating_sub(usize::from(u8::MAX));
+    let run = file[first..nul]
         .iter()
         .rposition(|b| !b.is_ascii_graphic())
-        .map_or(0, |p| p + 1);
+        .map_or(first, |p| first + p + 1);
     // From 32 characters on, the length byte is printable too.
-    (run.saturating_sub(1)..nul)
+    (run.saturating_sub(1).max(first)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAGIC, MAX_UNPACKED, is_sgd5, records};
+
+    /// `data` as one stored (not compressed) deflate block.
+    fn deflated(data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len()).unwrap();
+        [&[1], &len.to_le_bytes()[..], &(!len).to_le_bytes(), data].concat()
+    }
+
+    /// A record of `name` with `packed`, said to unpack to `unpacked` bytes.
+    fn record(name: &str, packed: &[u8], unpacked: usize) -> Vec<u8> {
+        let n = u32::try_from(packed.len() + 12).unwrap().to_le_bytes();
+        let unpacked = u32::try_from(unpacked).unwrap().to_le_bytes();
+        let length = [u8::try_from(name.len() + 1).unwrap()];
+        let marker = 0x000D_DCE7_u32.to_le_bytes();
+        [&length, name.as_bytes(), &[0, 0x32], &n, &marker, &n, &unpacked, packed].concat()
+    }
+
+    #[test]
+    fn records_give_their_names_and_containers() {
+        // A short name, one whose length byte is printable, the longest.
+        let names = ["PS_a", "VS_some_material_family_name_0123456789_Wrapped", &"n".repeat(254)];
+        let mut file = MAGIC.to_vec();
+        for (i, name) in names.iter().enumerate() {
+            let data = vec![i as u8; 100 * i];
+            file.extend(record(name, &deflated(&data), data.len()));
+        }
+
+        let found: Vec<_> = records(&file).collect();
+
+        assert!(is_sgd5(&file) && !is_sgd5(&file[1..]));
+        assert_eq!(found.iter().map(|r| r.name).collect::<Vec<_>>(), names.map(Some));
+        for (i, record) in found.iter().enumerate() {
+            assert_eq!(record.kind, 0x32);
+            assert_eq!(record.unpack(), Some(vec![i as u8; 100 * i]));
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_is_left_out_or_does_not_unpack() {
+        let data = [7; 50];
+        let packed = deflated(&data);
+        for wrong in [49, 51] {
+            let file = record("PS_a", &packed, wrong);
+            assert_eq!(records(&file).next().unwrap().unpack(), None, "{wrong}");
+        }
+        let cut = record("PS_a", &packed[..packed.len() - 1], data.len());
+        assert_eq!(records(&cut).next().unwrap().unpack(), None);
+        // Past the file's end, or absurdly large.
+        let whole = record("PS_a", &packed, data.len());
+        assert_eq!(records(&whole[..whole.len() - 1]).count(), 0);
+        assert_eq!(records(&record("PS_a", &packed, MAX_UNPACKED + 1)).count(), 0);
+        // Every way to cut or damage one: no panic.
+        for at in 0..whole.len() {
+            let mut damaged = whole.clone();
+            damaged[at] ^= 0xFF;
+            for file in [&whole[..at], &whole[at..], &damaged] {
+                records(file).for_each(|r| drop(r.unpack()));
+            }
+        }
+    }
 }
