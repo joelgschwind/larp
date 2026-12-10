@@ -25,6 +25,7 @@ A diagnostics build prints the time per phase (read, inflate, unpack, write, sto
 ## Documentation and CI
 
 - About 80 of the 235 `LARP_*` names in the code are missing from [environment-variables.md](environment-variables.md), `LARP_DSTORAGE_CACHE_GB` among them. Some are internal or for tests; sort those out first.
+- [faq.md](faq.md) calls **Modern PC** the default controls layout; [controls-and-input.md](controls-and-input.md) says **Classic PC**, which is what the code uses.
 - CI never builds with the `tracy` feature, so a break there goes unnoticed.
 
 ## Waiting for a Windows test
