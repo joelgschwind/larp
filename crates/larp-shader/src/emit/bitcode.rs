@@ -5,83 +5,10 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use crate::hash::HashMap;
 
 pub mod opt;
 mod pairs;
-
-/// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
-/// tables that are never iterated (so output ordering never depends on hashes).
-#[derive(Default)]
-pub(super) struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    pub(super) fn add(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let w = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
-            self.add(w);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let w = u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes"));
-            self.add(u64::from(w));
-            bytes = &bytes[4..];
-        }
-        if bytes.len() >= 2 {
-            let w = u16::from_ne_bytes(bytes[..2].try_into().expect("2 bytes"));
-            self.add(u64::from(w));
-            bytes = &bytes[2..];
-        }
-        if let Some(&b) = bytes.first() {
-            self.add(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.add(u64::from(i));
-    }
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.add(u64::from(i));
-    }
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add(u64::from(i));
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add(i);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
-    }
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.add(i as u64);
-    }
-}
-
-pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -279,7 +206,7 @@ enum MdDef {
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: FxHashMap<TypeDef, u32>,
+    type_ids: HashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order
     /// is unchanged while hot queries (`i32`, `bool`, `void`, `f32`) avoid hashing.
     ty_void: Option<Ty>,
@@ -288,10 +215,10 @@ pub(crate) struct Module {
     ty_i32: Option<Ty>,
     ty_f32: Option<Ty>,
     consts: Vec<(Ty, Const)>,
-    const_ids: FxHashMap<(Ty, Const), u32>,
+    const_ids: HashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: FxHashMap<String, u32>,
+    func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,

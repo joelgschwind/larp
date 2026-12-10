@@ -5,12 +5,41 @@
 //! `XDAT` table before it indexing blobs after it, among them `xbop`
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
+//!
+//! # From container to host shader
+//!
+//! [`emit::translate`] takes these steps:
+//!
+//! 1. [`native`] unpacks the GFX10 program and what the console compiler noted about its inputs,
+//!    root signature and resources; [`gfx10`] decodes the instructions.
+//! 2. [`ir`] gives every register write a value of its own (SSA), one instruction for one
+//!    ([`spill`] first puts back user data a compute program reads from a table).
+//! 3. [`structure`] turns the lane masks into a condition per lane: the program as one lane runs
+//!    it, which is how DXIL is written.
+//! 4. [`resource`] finds where each descriptor comes from, [`io`] what inputs and exports mean.
+//! 5. [`emit`] writes the DXIL: `lower.rs` one instruction after another, `bitcode.rs` and its
+//!    clean-up `bitcode/opt.rs` the module, `container.rs` what is around it.
+//!
+//! A program can need several attempts. `lower.rs` starts over when a value that has no host
+//! form turns out to be read. A console wave of 64 lanes on a host with waves of 32 (NVIDIA) is
+//! tried in several forms, exact ones first, until one fits (`emit_forms` in `emit/mod.rs`).
+//! What applies to single programs of the title is in `emit/by_hash`.
+//!
+//! # What has to hold
+//!
+//! - The same container gives the same bytes on the same kind of host. Drivers keep pipelines by
+//!   them, and `larp translate --digests` and `--against` compare two builds by them. So nothing
+//!   may follow the order of a hash table, or what was translated before.
+//! - A shader that cannot be translated is an error, never a guess. Known exceptions are marked
+//!   `shortcut:` where they are made.
+//! - Every file here is in one of the lists below, which the shader cache keys on.
 
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
 pub mod gfx10;
+pub mod hash;
 pub mod io;
 pub mod ir;
 pub mod native;
@@ -35,6 +64,39 @@ pub enum ShaderError {
     /// Valid code the translator cannot handle yet: an opcode name or a construct.
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
+    /// The translator broke one of its own rules (a panic, [`caught`]).
+    #[error("the translator failed: {0}")]
+    Failed(String),
+}
+
+/// Runs a translation; a panic in it is an error of that one shader. The panic hook has
+/// reported it by then, with its place. `f` may be given up half-way: what it changes is its
+/// own, but for this thread's settings, which [`scoped`] puts back.
+pub(crate) fn caught<R>(f: impl FnOnce() -> Result<R, ShaderError>) -> Result<R, ShaderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let what = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        Err(ShaderError::Failed(what.unwrap_or("a panic").to_owned()))
+    })
+}
+
+/// Runs `f` with this thread's `setting` at `value`. The one before is back when `f` returns or
+/// unwinds, so a program that fails does not change the translation of the next.
+pub(crate) fn scoped<T: Copy + 'static, R>(
+    setting: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(setting, setting.replace(value));
+    f()
 }
 
 /// Subsystem sources included per-program via [`emit::rules_for`] rather than
@@ -87,6 +149,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
         include_str!("gfx10/sp3.rs"),
+        include_str!("hash.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),
         include_str!("lib.rs"),
@@ -134,3 +197,25 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A panic is an error of the shader it happened to, and the settings it was translated
+    /// with do not stay for the next one.
+    #[test]
+    fn a_panic_is_an_error_and_leaves_no_setting_behind() {
+        thread_local!(static SETTING: Cell<u32> = const { Cell::new(1) });
+        let failed = caught::<()>(|| {
+            scoped(&SETTING, 2, || {
+                scoped(&SETTING, 3, || panic!("rule {} broken", SETTING.get()))
+            })
+        });
+        assert_eq!(failed, Err(ShaderError::Failed("rule 3 broken".to_owned())));
+        assert_eq!(SETTING.get(), 1);
+        assert_eq!(caught(|| Ok(scoped(&SETTING, 4, || SETTING.get()))), Ok(4));
+        assert_eq!(SETTING.get(), 1);
+    }
+}
