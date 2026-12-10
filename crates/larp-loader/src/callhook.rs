@@ -202,7 +202,7 @@ mod tests {
         // sub rsp,0x28; call target; add rsp,0x28; ret
         let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
         let probe = POOL
-            .place_with(t, code.len(), |at| {
+            .place_with(&code::Writing::begin(), t, code.len(), |at| {
                 code[5..9].copy_from_slice(&code::rel32(at + 9, t).unwrap().to_le_bytes());
                 Ok(code)
             })

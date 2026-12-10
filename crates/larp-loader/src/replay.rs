@@ -466,8 +466,8 @@ mod tests {
         // Our own image's TLS index, and where in its block the bytes are.
         let index = crate::threads::own_tls_index();
         replay_bytes(index, 0, 0);
-        let at = BYTES.with(|bytes| bytes.as_ptr() as usize).wrapping_sub(block());
-        replay_bytes(index, at, at.wrapping_add(1));
+        let at = BYTES.with(|bytes| bytes.as_ptr() as usize).checked_sub(block()).expect("in our image's block");
+        replay_bytes(index, at, at + 1);
         replay_for(&[5, 6, 7]);
 
         // push rbx; sub rsp, 0x40; the four stack arguments passed on;

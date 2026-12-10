@@ -8,10 +8,10 @@
 //! Generated code shares blocks of [`BLOCK`] bytes, the unit Windows hands
 //! out addresses in. A block is executable at all times, and writable too
 //! only while a piece is added ([`Writable`]), because other pieces of it
-//! may be running.
+//! may be running. One thread writes at a time ([`Writing`]).
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -45,7 +45,7 @@ impl Pool {
     /// Puts `code` (position-independent) within reach of `near` and
     /// returns its address.
     pub(crate) fn place(&self, near: usize, code: &[u8]) -> Result<usize, DetourError> {
-        self.place_with(near, code.len(), |_| Ok(code.to_vec()))
+        self.place_with(&Writing::begin(), near, code.len(), |_| Ok(code.to_vec()))
     }
 
     /// [`Self::place`] for code that depends on its own address: `build`
@@ -53,6 +53,7 @@ impl Pool {
     /// is used up on an error.
     pub(crate) fn place_with(
         &self,
+        writing: &Writing,
         near: usize,
         len: usize,
         build: impl FnOnce(usize) -> Result<Vec<u8>, DetourError>,
@@ -77,7 +78,7 @@ impl Pool {
             return Err(DetourError::Length(code.len()));
         }
         // SAFETY: a part of our block that no one has the address of yet.
-        unsafe { Writable::new(at, len)?.write(&code) };
+        unsafe { Writable::new(writing, at, len)?.write(&code) };
         blocks[index].1 = (used + len).next_multiple_of(ALIGN);
         Ok(at)
     }
@@ -129,19 +130,50 @@ fn allocate_near(
     Err(DetourError::NoRoom(base))
 }
 
+/// The right to change code, which one thread has at a time. Protection
+/// belongs to whole pages: of two threads writing to one page, the first
+/// to finish would take the other's access away in the middle of its write,
+/// and the other would leave the page writable.
+pub(crate) struct Writing(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+static WRITING: Mutex<()> = Mutex::new(());
+
+impl Writing {
+    /// Waits for the thread that has it. A thread that has it passes it on
+    /// and does not ask again.
+    pub(crate) fn begin() -> Writing {
+        Writing(WRITING.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// `None` while another thread has it: for an exception handler, which
+    /// must not wait.
+    pub(crate) fn try_begin() -> Option<Writing> {
+        match WRITING.try_lock() {
+            Ok(guard) => Some(Writing(guard)),
+            Err(TryLockError::Poisoned(e)) => Some(Writing(e.into_inner())),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
 /// Code made writable (and left executable) until this is dropped, which
 /// gives it its protection back and flushes it.
-pub(crate) struct Writable {
+pub(crate) struct Writable<'a> {
+    _writing: &'a Writing,
     at: usize,
     len: usize,
     protection: PAGE_PROTECTION_FLAGS,
 }
 
-impl Writable {
+impl<'a> Writable<'a> {
     /// # Safety
     /// `[at, at + len)` is mapped in pages of one protection, and stays
     /// mapped while this lives.
-    pub(crate) unsafe fn new(at: usize, len: usize) -> Result<Writable, DetourError> {
+    pub(crate) unsafe fn new(
+        writing: &'a Writing,
+        at: usize,
+        len: usize,
+    ) -> Result<Self, DetourError> {
         let mut protection = 0;
         // SAFETY: changes the protection of mapped memory, by contract.
         let changed = unsafe {
@@ -156,6 +188,7 @@ impl Writable {
             return Err(DetourError::Protect(at));
         }
         Ok(Writable {
+            _writing: writing,
             at,
             len,
             protection,
@@ -184,7 +217,7 @@ impl Writable {
     }
 }
 
-impl Drop for Writable {
+impl Drop for Writable<'_> {
     fn drop(&mut self) {
         let mut ignored = 0;
         // SAFETY: the memory `new` changed, given back what it had.
@@ -270,7 +303,7 @@ mod tests {
         let near = returns as *const () as usize;
         let first = pool.place(near, &[0xC3]).unwrap();
         assert!(
-            pool.place_with(near, 64, |_| Err(DetourError::Reach(0)))
+            pool.place_with(&Writing::begin(), near, 64, |_| Err(DetourError::Reach(0)))
                 .is_err()
         );
         assert_eq!(pool.place(near, &[0xC3]).unwrap(), first + ALIGN);
@@ -292,5 +325,57 @@ mod tests {
         assert!(bytes.iter().all(|&b| b == 0));
         bytes.fill(1);
         assert!(data_near(base, REACH, 16).is_err());
+    }
+
+    /// Neighbours in one page, written over by many threads at once while
+    /// they run: every write must find the page writable, and every call
+    /// find whole code.
+    #[test]
+    fn threads_patch_neighbours_in_one_page() {
+        let near = returns as *const () as usize;
+        let at: Vec<usize> = (0..8)
+            .map(|_| POOL.place(near, &returns(0)).unwrap())
+            .collect();
+        std::thread::scope(|threads| {
+            for &at in &at {
+                threads.spawn(move || {
+                    // SAFETY: the function placed there, this thread's own.
+                    let f: extern "system" fn() -> u32 = unsafe { std::mem::transmute(at) };
+                    for n in 0..500u32 {
+                        // SAFETY: as above, and not running now.
+                        unsafe { crate::detour::patch(at, &returns(n), &returns(n + 1)) }.unwrap();
+                        assert_eq!(f(), n + 1);
+                        POOL.place(near, &[0xC3]).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// What the test above can only catch by chance.
+    #[test]
+    fn a_second_writer_waits_for_the_first() {
+        let at = POOL
+            .place(returns as *const () as usize, &returns(1))
+            .unwrap();
+        // SAFETY: the function placed there.
+        let f: extern "system" fn() -> u32 = unsafe { std::mem::transmute(at) };
+        let writing = Writing::begin();
+        std::thread::scope(|threads| {
+            assert!(
+                threads
+                    .spawn(|| Writing::try_begin().is_none())
+                    .join()
+                    .unwrap()
+            );
+            // SAFETY: as above; it runs meanwhile, but only if this fails.
+            let second = threads
+                .spawn(move || unsafe { crate::detour::patch(at, &returns(1), &returns(2)) });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!((f(), second.is_finished()), (1, false));
+            drop(writing);
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(f(), 2);
     }
 }

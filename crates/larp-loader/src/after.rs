@@ -141,7 +141,7 @@ mod tests {
         code.extend([0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3]);
         let mut old = [0xE8; 5];
         let at = POOL
-            .place_with(to, code.len(), |at| {
+            .place_with(&code::Writing::begin(), to, code.len(), |at| {
                 old[1..].copy_from_slice(&code::rel32(at + call + 5, to).unwrap().to_le_bytes());
                 code[call..call + 5].copy_from_slice(&old);
                 Ok(code)

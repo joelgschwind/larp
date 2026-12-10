@@ -28,7 +28,7 @@ use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
 
-use crate::code::{Writable, data_near};
+use crate::code::{Writable, Writing, data_near};
 use crate::windows::SCN_MEM_EXECUTE;
 
 /// A range of the image's data to move.
@@ -405,12 +405,13 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
         for (m, &home) in moved.iter().zip(&homes) {
             std::ptr::copy_nonoverlapping((base + m.rva as usize) as *const u8, home as *mut u8, m.len as usize);
         }
+        let writing = Writing::begin();
         for section in &code {
             let mut fields = aimed.iter().filter(|(field, _)| section.contains(field)).peekable();
             if fields.peek().is_none() {
                 continue;
             }
-            let _writable = Writable::new(base + section.start as usize, section.len()).map_err(|_| MoveError::Protect(section.start))?;
+            let _writable = Writable::new(&writing, base + section.start as usize, section.len()).map_err(|_| MoveError::Protect(section.start))?;
             for &(field, new) in fields {
                 ((base + field as usize) as *mut i32).write_unaligned(new);
             }

@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use larp_pe::ImageInfo;
 use memchr::memmem;
 
-use crate::code::{POOL, Writable, rel32};
+use crate::code::{POOL, Writable, Writing, rel32};
 use crate::windows::SCN_MEM_EXECUTE;
 
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
@@ -57,6 +57,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     // Placed from the image's start, so in reach of all of an image that
     // is not larger than a gigabyte; `patch` checks each call.
     let thunks = POOL.place(base, &thunks(index))?;
+    let writing = Writing::begin();
     let mut patched = 0;
     for section in info
         .sections
@@ -66,7 +67,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         let start = base + section.rva as usize;
         // SAFETY: a section of the mapped image, of which no code runs yet.
         patched += unsafe {
-            let mut code = Writable::new(start, section.virtual_size as usize)?;
+            let mut code = Writable::new(&writing, start, section.virtual_size as usize)?;
             patch(code.bytes(), start, thunks)?
         };
     }

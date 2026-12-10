@@ -26,7 +26,7 @@
 //! whole buffers back that way while it loads.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Instruction, OpKind, Register};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, M128A};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::System::Threading::GetCurrentProcessorNumber;
 
-use crate::code::Writable;
+use crate::code::{Writable, Writing};
 
 /// The host's page size: the faulting instruction's page is readable, the
 /// next one need not be.
@@ -528,8 +528,6 @@ static QUERIES: AtomicU64 = AtomicU64::new(0);
 static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
-static REPLACING: AtomicBool = AtomicBool::new(false);
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. True when it did, `ctx` then holding
@@ -841,8 +839,8 @@ fn next_page_readable(rip: u64) -> bool {
 /// change in one atomic store, which it sees whole or not at all (one that
 /// faulted before it finds the jump and resumes: [`Op::Replaced`]); that
 /// needs them inside one aligned 8-byte word, as they are at seven addresses
-/// of eight. One thread replaces at a time, so that each gives the page back
-/// the protection it found. False where any of this cannot be had: the
+/// of eight. One thread writes code at a time ([`Writing`]), so that each gives the
+/// page back the protection it found. False where any of this cannot be had: the
 /// instruction is as it was.
 ///
 /// # Safety
@@ -857,21 +855,21 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     if shift > 48 {
         return false;
     }
-    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+    let Some(writing) = Writing::try_begin() else {
         return false;
-    }
+    };
     let jump = (0xeb | u64::from(displacement as u8) << 8) << shift;
     let mask = 0xffff << shift;
     // SAFETY: an aligned word of code; the store is atomic, so a thread
     // running the code sees the old instruction or the jump.
-    let replaced = unsafe {
-        Writable::new(word as usize, 8).map(|_writable| {
-            let cell = AtomicU64::from_ptr(word as *mut u64);
-            let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
-        })
-    };
-    REPLACING.store(false, std::sync::atomic::Ordering::Release);
-    replaced.is_ok()
+    unsafe {
+        let Ok(_writable) = Writable::new(&writing, word as usize, 8) else {
+            return false;
+        };
+        let cell = AtomicU64::from_ptr(word as *mut u64);
+        let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
+    }
+    true
 }
 
 #[cfg(test)]

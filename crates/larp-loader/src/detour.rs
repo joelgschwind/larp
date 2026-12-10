@@ -27,7 +27,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::code::{self, JUMP_LEN, POOL, Pool, Writable, rel32};
+use crate::code::{self, JUMP_LEN, POOL, Pool, Writable, Writing, rel32};
 
 /// The most bytes a detour displaces: a five-byte jump can end inside an
 /// instruction of up to fifteen.
@@ -143,11 +143,12 @@ unsafe fn detour_in(
     if let Some(&at) = rip_relative.iter().find(|&&at| at + 4 > len) {
         return Err(DetourError::Displacement(at));
     }
+    let writing = Writing::begin();
     // First, so that a refusal leaves nothing behind.
     // SAFETY: mapped code, by contract.
-    let mut entry = unsafe { Writable::new(target, len) }?;
+    let mut entry = unsafe { Writable::new(&writing, target, len) }?;
     let mut patched = Vec::new();
-    let relay = pool.place_with(target, JUMP_LEN + len + JUMP_LEN, |relay| {
+    let relay = pool.place_with(&writing, target, JUMP_LEN + len + JUMP_LEN, |relay| {
         let copy = relay + JUMP_LEN;
         let mut code = code::jump(hook).to_vec();
         code.extend(displaced);
@@ -205,7 +206,7 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     unsafe {
         check_displaced(target, entry)?;
         let jump = branch(0xE9, target, reachable(target, hook)?, entry.len(), 0xCC)?;
-        Writable::new(target, entry.len())?.write(&jump);
+        Writable::new(&Writing::begin(), target, entry.len())?.write(&jump);
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -233,7 +234,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     unsafe {
         check(target, old)?;
         let call = branch(0xE8, target, reachable(target, hook)?, old.len(), 0x90)?;
-        Writable::new(target, old.len())?.write(&call);
+        Writable::new(&Writing::begin(), target, old.len())?.write(&call);
     }
     Ok(())
 }
@@ -260,7 +261,7 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     // SAFETY: mapped code that no thread runs, by contract.
     unsafe {
         check(target, old)?;
-        Writable::new(target, old.len())?.write(new);
+        Writable::new(&Writing::begin(), target, old.len())?.write(new);
     }
     Ok(())
 }
@@ -281,7 +282,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     unsafe {
         check_displaced(target, old)?;
         let call = branch(0xE8, target, POOL.place(target, stub)?, old.len(), 0x90)?;
-        Writable::new(target, old.len())?.write(&call);
+        Writable::new(&Writing::begin(), target, old.len())?.write(&call);
     }
     Ok(())
 }
