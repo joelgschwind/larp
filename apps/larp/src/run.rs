@@ -22,9 +22,9 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
-    let original_hash = prepared.original_hash.clone();
-    let hash = prepared.original_hash.to_hex();
+    let prepared = larp_loader::prepare(original)?;
+    let original_hash = prepared.original_hash;
+    let hash = original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -50,18 +50,13 @@ pub fn run(
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
-    let image = Arc::new(larp_loader::load(&prepared, &images)?);
+    let image = Arc::new(larp_loader::load(prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
 
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
-    drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
@@ -224,7 +219,10 @@ pub fn run(
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                // Read again for this rare case: the file is over a hundred
+                // megabytes, and `load` is done with it.
+                let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+                crate::hud_virtual::install(&image, &hash, &original, res)?;
                 size
             } else {
                 (3840, 2160)
@@ -239,7 +237,6 @@ pub fn run(
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
-    drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();

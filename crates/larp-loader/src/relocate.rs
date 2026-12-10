@@ -27,12 +27,9 @@
 use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
-#[cfg(windows)]
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-#[cfg(windows)]
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::code::{Writable, Writing, data_near};
+use crate::windows::SCN_MEM_EXECUTE;
 
 /// A range of the image's data to move.
 #[derive(Debug, Clone, Copy)]
@@ -75,19 +72,40 @@ pub enum MoveError {
     Protect(u32),
 }
 
-/// What the image's headers say that the search needs.
-struct Layout {
+/// What the image's headers say that the search needs. The tables are the
+/// image's own, where they are mapped: the title's have hundreds of
+/// thousands of entries.
+struct Layout<'a> {
     /// Executable sections, as offsets in the image.
     code: Vec<Range<u32>>,
-    /// The function table: (begin, end), sorted.
-    functions: Vec<(u32, u32)>,
-    /// Offsets in the image of its absolute 64-bit pointers.
-    pointers: Vec<u32>,
+    functions: Functions<'a>,
+    /// The base relocation table, which names the absolute pointers.
+    relocations: &'a [u8],
+}
+
+/// A `RUNTIME_FUNCTION`: begin, end and unwind data.
+type Function = [u8; 12];
+
+/// The image's function table, sorted as Windows requires it.
+struct Functions<'a>(&'a [Function]);
+
+impl Functions<'_> {
+    /// The (begin, end) of entry `i`.
+    fn get(&self, i: usize) -> Option<(u32, u32)> {
+        let [b0, b1, b2, b3, e0, e1, e2, e3, ..] = *self.0.get(i)?;
+        Some((u32::from_le_bytes([b0, b1, b2, b3]), u32::from_le_bytes([e0, e1, e2, e3])))
+    }
+
+    /// How many functions begin at `rva` or below it.
+    fn up_to(&self, rva: u32) -> usize {
+        self.0.partition_point(|&[a, b, c, d, ..]| u32::from_le_bytes([a, b, c, d]) <= rva)
+    }
 }
 
 /// # Safety
-/// `base` is a mapped PE32+ image.
-unsafe fn layout(base: usize) -> Option<Layout> {
+/// `base` is a mapped PE32+ image that stays mapped for `'a`, with nothing
+/// written to its function and relocation tables.
+unsafe fn layout<'a>(base: usize) -> Option<Layout<'a>> {
     // SAFETY: the headers of a mapped image, each read inside its first
     // page or where the headers say a directory lies.
     unsafe {
@@ -103,39 +121,24 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         let sections = u16_at(pe + 6) as usize;
         let optional = pe + 24;
         let first = optional + u16_at(pe + 20) as usize;
-        let directory = |i: usize| (u32_at(optional + 112 + 8 * i), u32_at(optional + 112 + 8 * i + 4));
-        let mut code = Vec::new();
-        for s in 0..sections {
-            let at = first + 40 * s;
-            if u32_at(at + 36) & 0x2000_0000 != 0 {
-                code.push(u32_at(at + 12)..u32_at(at + 12) + u32_at(at + 8));
-            }
-        }
-        let (table, size) = directory(3);
-        let mut functions: Vec<(u32, u32)> = (0..size as usize / 12)
-            .map(|i| (u32_at(table as usize + 12 * i), u32_at(table as usize + 12 * i + 4)))
-            .filter(|&(b, e)| b < e)
+        let directory = |i: usize| {
+            let at = optional + 112 + 8 * i;
+            (base + u32_at(at) as usize, u32_at(at + 4) as usize)
+        };
+        let code = (0..sections)
+            .map(|s| first + 40 * s)
+            .filter(|&at| u32_at(at + 36) & SCN_MEM_EXECUTE != 0)
+            .map(|at| u32_at(at + 12)..u32_at(at + 12) + u32_at(at + 8))
             .collect();
-        functions.sort_unstable();
-        let (relocations, size) = directory(5);
-        let mut pointers = Vec::new();
-        let mut at = relocations as usize;
-        let end = at + size as usize;
-        while at + 8 <= end {
-            let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 || at + block > end {
-                break;
-            }
-            for e in (at + 8..at + block).step_by(2) {
-                let entry = u16_at(e);
-                // IMAGE_REL_BASED_DIR64
-                if entry >> 12 == 10 {
-                    pointers.push(page + (entry & 0xFFF) as u32);
-                }
-            }
-            at += block;
+        let (table, size) = directory(3);
+        let mut functions = std::slice::from_raw_parts(table as *const Function, size / size_of::<Function>());
+        // Room the linker left at the end.
+        while let [rest @ .., [0, 0, 0, 0, ..]] = functions {
+            functions = rest;
         }
-        Some(Layout { code, functions, pointers })
+        let (table, size) = directory(5);
+        let relocations = std::slice::from_raw_parts(table as *const u8, size);
+        Some(Layout { code, functions: Functions(functions), relocations })
     }
 }
 
@@ -144,6 +147,42 @@ fn holder(ranges: &[(u32, u32, usize)], rva: u32) -> Option<usize> {
     let i = ranges.partition_point(|&(begin, ..)| begin <= rva);
     let (begin, len, index) = *ranges.get(i.checked_sub(1)?)?;
     (rva - begin < len).then_some(index)
+}
+
+/// Calls `each` with the offset and value of every 32-bit field of `code`
+/// (at offset `at` in the image, the fields at every byte) that lands in
+/// `span` or up to four bytes before it, read as a displacement from the
+/// field's end or as an offset from the image base.
+fn fields_near(code: &[u8], at: u32, span: Range<u32>, mut each: impl FnMut(u32, u32)) {
+    /// Fields looked at together. Next to none of a stretch's land near, so
+    /// most stretches end with one answer for all, which the compiler gets
+    /// with vector instructions from the four walks in steps of four.
+    const STRETCH: usize = 128;
+    let low = span.start.wrapping_sub(4);
+    let len = span.end.wrapping_sub(low);
+    let near = |field: u32, value: u32| {
+        (field.wrapping_add(4).wrapping_add(value).wrapping_sub(low) < len) | (value.wrapping_sub(low) < len)
+    };
+    let value = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let count = code.len().saturating_sub(3);
+    for start in (0..count).step_by(STRETCH) {
+        let first = at.wrapping_add(start as u32);
+        if let Some(stretch) = code.get(start..start + STRETCH + 3) {
+            let any = (0..4).fold(false, |any, phase| {
+                let fields = stretch[phase..phase + STRETCH].chunks_exact(4);
+                (0u32..).zip(fields).fold(any, |any, (i, b)| any | near(first.wrapping_add(phase as u32 + 4 * i), value(b)))
+            });
+            if !any {
+                continue;
+            }
+        }
+        for i in start..count.min(start + STRETCH) {
+            let (field, value) = (at.wrapping_add(i as u32), value(&code[i..i + 4]));
+            if near(field, value) {
+                each(field, value);
+            }
+        }
+    }
 }
 
 /// A reference found in the code: the displacement field (its offset in
@@ -202,7 +241,7 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
         _ => return Ok((Vec::new(), 0, 0, layout.code)),
     };
 
-    for &at in &layout.pointers {
+    for (_, at) in crate::prepare::dir64(layout.relocations) {
         // SAFETY: a relocated pointer of the image.
         let to = unsafe { ((base + at as usize) as *const u64).read_unaligned() };
         if let Some(range) = to.checked_sub(base as u64).and_then(|rva| holder(&ranges, u32::try_from(rva).ok()?)) {
@@ -217,19 +256,14 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
     for section in &layout.code {
         // SAFETY: a section of the mapped image.
         let code = unsafe { std::slice::from_raw_parts((base + section.start as usize) as *const u8, section.len()) };
-        for (i, w) in code.windows(4).enumerate() {
-            let value = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-            let next = section.start.wrapping_add(i as u32 + 4).wrapping_add(value);
-            // One compare for the common case: nowhere near.
-            if next.wrapping_sub(lowest.wrapping_sub(4)) >= highest - lowest + 4 && value.wrapping_sub(lowest) >= highest - lowest {
-                continue;
-            }
+        fields_near(code, section.start, lowest..highest, |field, value| {
+            let next = field.wrapping_add(4).wrapping_add(value);
             if [0u32, 1, 2, 4].iter().any(|&tail| holder(&ranges, next.wrapping_add(tail)).is_some())
                 || holder(&ranges, value).is_some()
             {
-                candidates.push(section.start + i as u32);
+                candidates.push(field);
             }
-        }
+        });
     }
 
     // The instructions around them, function by function.
@@ -247,12 +281,12 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
             c += 1;
             continue;
         };
-        let i = layout.functions.partition_point(|&(begin, _)| begin <= at);
-        let (begin, end) = match i.checked_sub(1).map(|i| layout.functions[i]) {
+        let i = layout.functions.up_to(at);
+        let (begin, end) = match i.checked_sub(1).and_then(|i| layout.functions.get(i)) {
             Some((begin, end)) if at < end => (begin, end),
             before => (
                 before.map_or(section.start, |(_, end)| end.max(section.start)),
-                layout.functions.get(i).map_or(section.end, |&(begin, _)| begin.min(section.end)),
+                layout.functions.get(i).map_or(section.end, |(begin, _)| begin.min(section.end)),
             ),
         };
         let mut image_relative = None;
@@ -334,7 +368,6 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
 /// `base` is the title's image, mapped, of the build `moved` was written
 /// for; no title code runs yet, and none has run that could have kept an
 /// address inside a range.
-#[cfg(windows)]
 pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, MoveError> {
     // SAFETY: by contract.
     let (sites, lowest, highest, code) = unsafe { search(base, moved) }?;
@@ -347,7 +380,7 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     // with instructions that fault on an address not aligned.
     let span = |m: &Moved| ((m.rva & 63) as usize + m.room.max(m.len) as usize).next_multiple_of(64);
     let total: usize = moved.iter().map(span).sum();
-    let block = crate::tls::near_block(base + lowest as usize, (highest - lowest) as usize, total).map_err(|_| MoveError::NoRoom(total))? as usize;
+    let block = data_near(base + lowest as usize, (highest - lowest) as usize, total).map_err(|_| MoveError::NoRoom(total))?;
     let mut homes = Vec::with_capacity(moved.len());
     let mut next = block;
     for m in moved {
@@ -372,17 +405,16 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
         for (m, &home) in moved.iter().zip(&homes) {
             std::ptr::copy_nonoverlapping((base + m.rva as usize) as *const u8, home as *mut u8, m.len as usize);
         }
+        let writing = Writing::begin();
         for section in &code {
-            let start = base + section.start as usize;
-            let mut old = 0u32;
-            if VirtualProtect(start as *const _, section.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                return Err(MoveError::Protect(section.start));
+            let mut fields = aimed.iter().filter(|(field, _)| section.contains(field)).peekable();
+            if fields.peek().is_none() {
+                continue;
             }
-            for &(field, new) in aimed.iter().filter(|(field, _)| section.contains(field)) {
+            let _writable = Writable::new(&writing, base + section.start as usize, section.len()).map_err(|_| MoveError::Protect(section.start))?;
+            for &(field, new) in fields {
                 ((base + field as usize) as *mut i32).write_unaligned(new);
             }
-            VirtualProtect(start as *const _, section.len(), old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), start as *const _, section.len());
         }
     }
     tracing::debug!(ranges = moved.len(), references = aimed.len(), block = format_args!("{block:#x}"), bytes = total, "title data: moved");
@@ -401,14 +433,15 @@ pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
     starts
         .iter()
         .map(|&start| {
-            let i = layout.functions.partition_point(|&(begin, _)| begin < start);
-            layout.functions.get(i).filter(|&&(begin, _)| begin == start).map(|&(_, end)| end).or_else(|| {
+            let i = layout.functions.up_to(start);
+            let before = i.checked_sub(1).and_then(|i| layout.functions.get(i));
+            before.filter(|&(begin, _)| begin == start).map(|(_, end)| end).or_else(|| {
                 // A leaf function has no entry: it ends with its first
                 // `ret`, if no function of the table lies in between.
-                let limit = layout.functions.get(i).map_or(u32::MAX, |&(begin, _)| begin).min(start.saturating_add(256));
-                layout.functions.get(i.wrapping_sub(1)).is_none_or(|&(_, end)| end <= start).then_some(())?;
-                // SAFETY: mapped code of the image, by the caller's word
-                // that a function starts here.
+                before.is_none_or(|(_, end)| end <= start).then_some(())?;
+                let section = layout.code.iter().find(|s| s.contains(&start))?;
+                let limit = layout.functions.get(i).map_or(section.end, |(begin, _)| begin.min(section.end)).min(start.saturating_add(256));
+                // SAFETY: mapped code of the image, up to its section's end.
                 let bytes = unsafe { std::slice::from_raw_parts((base + start as usize) as *const u8, (limit - start) as usize) };
                 let mut decoder = Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE);
                 while decoder.can_decode() {
@@ -476,10 +509,10 @@ mod tests {
         // SAFETY: the buffer holds the minimal PE32+ image above; the walk
         // reads only inside it once the block-size bound holds.
         let layout = unsafe { layout(base) }.expect("headers");
+        let pointers: Vec<_> = crate::prepare::dir64(layout.relocations).collect();
         assert!(
-            layout.pointers.is_empty(),
-            "walked past the relocation directory: {:?}",
-            layout.pointers
+            pointers.is_empty(),
+            "walked past the relocation directory: {pointers:?}"
         );
     }
 

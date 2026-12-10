@@ -3,7 +3,6 @@
 //! target allocation and pause-map behavior are being validated.
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions};
-use larp_pe::ImageInfo;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Shared pair read by the title's UI references and its settings copy.
@@ -129,9 +128,9 @@ struct Change {
 
 /// Installs only after every instruction has been checked against the
 /// original image and decoded. Roll back earlier writes if a later one fails.
-pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> Result<()> {
+pub fn install(image: &larp_loader::LoadedImage, hash: &str, original: &[u8], output: (u32, u32)) -> Result<()> {
     ensure!(hash == RETAIL, "virtual HUD supports the retail executable only");
-    let info = ImageInfo::parse(original)?;
+    let (base, info) = (image.base(), image.info());
     let memory = larp_loader::near_data(base, 16)?;
     ensure!(memory % std::mem::align_of::<AtomicU64>() == 0, "unaligned HUD size storage");
     let (virtual_width, virtual_height) = larp_hle::modules::d3d12x::selected_virtual_size(output)

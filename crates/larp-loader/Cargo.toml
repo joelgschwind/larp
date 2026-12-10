@@ -16,6 +16,7 @@ tracing.workspace = true
 larp-tracy.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
+memchr.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
@@ -27,6 +28,10 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# `CreateFileMappingW`, for a view that cannot be made writable.
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).

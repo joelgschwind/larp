@@ -300,6 +300,13 @@ unsafe extern "C" {
     static _tls_used: TlsDirectory;
 }
 
+/// Our own image's slot in a thread's TLS array.
+#[cfg(test)]
+pub(crate) fn own_tls_index() -> u32 {
+    // SAFETY: the linker's directory; Windows wrote the index at start.
+    unsafe { _tls_used.index.read() }
+}
+
 impl OwnTls {
     fn save() -> OwnTls {
         let array: *const *mut u8;

@@ -36,12 +36,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use crate::code::{self, Load, POOL};
 use crate::detour::{DetourError, detour};
 
 /// The most slots that can be added.
@@ -176,14 +172,27 @@ extern "C" fn end(entry: *const Entry) {
     }
 }
 
-/// One run of the function at [rbx] with the arguments the thunk saved.
+/// One run of the function at [rbx] with the arguments the thunk saved: the
+/// stack's word by word, which for eight of them is quicker than `rep movsq`.
 macro_rules! run {
     () => {
         "
-        lea rsi, [rbp + 0x30]
-        lea rdi, [rsp + 0x20]
-        mov ecx, 8
-        rep movsq
+        mov rax, [rbp + 0x30]
+        mov r11, [rbp + 0x38]
+        mov [rsp + 0x20], rax
+        mov [rsp + 0x28], r11
+        mov rax, [rbp + 0x40]
+        mov r11, [rbp + 0x48]
+        mov [rsp + 0x30], rax
+        mov [rsp + 0x38], r11
+        mov rax, [rbp + 0x50]
+        mov r11, [rbp + 0x58]
+        mov [rsp + 0x40], rax
+        mov [rsp + 0x48], r11
+        mov rax, [rbp + 0x60]
+        mov r11, [rbp + 0x68]
+        mov [rsp + 0x50], rax
+        mov [rsp + 0x58], r11
         mov rcx, [rsp + 0x80]
         mov rdx, [rsp + 0x88]
         mov r8, [rsp + 0x90]
@@ -217,8 +226,7 @@ std::arch::global_asm!(
         jz 5f
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
-        jne 5f
-        jmp 2f
+        je 2f
     5:
         jmp qword ptr [r11]
     2:
@@ -228,10 +236,6 @@ std::arch::global_asm!(
         .seh_setframe rbp, 0
         push rbx
         .seh_pushreg rbx
-        push rsi
-        .seh_pushreg rsi
-        push rdi
-        .seh_pushreg rdi
         push r12
         .seh_pushreg r12
         sub rsp, 0x100
@@ -275,8 +279,6 @@ std::arch::global_asm!(
         movaps xmm0, [rsp + 0xF0]
         add rsp, 0x100
         pop r12
-        pop rdi
-        pop rsi
         pop rbx
         pop rbp
         ret
@@ -400,55 +402,25 @@ pub fn replayed() -> usize {
 /// Each range is a whole function of mapped title code; no title code runs
 /// yet.
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
-    // One stub per function: `mov r11, entry; mov rax, thunk; jmp rax`.
-    const STUB: usize = 24;
-    let entries: &'static [Entry] = Vec::leak(functions.iter().map(|&(.., dirty)| Entry { original: AtomicUsize::new(0), dirty }).collect());
-    let bytes = (functions.len() * STUB).max(1);
-    // SAFETY: a fresh allocation of ours.
-    let stubs = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-    let mut failed = Vec::new();
-    if stubs == 0 {
-        return functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect();
-    }
-    for (i, entry) in entries.iter().enumerate() {
-        let mut code = [0xCCu8; STUB];
-        code[..2].copy_from_slice(&[0x49, 0xBB]);
-        code[2..10].copy_from_slice(&(entry as *const Entry as u64).to_le_bytes());
-        code[10..12].copy_from_slice(&[0x48, 0xB8]);
-        code[12..20].copy_from_slice(&(larp_replay_thunk as *const () as u64).to_le_bytes());
-        code[20..22].copy_from_slice(&[0xFF, 0xE0]);
-        // SAFETY: inside the allocation above, still writable.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
-    }
-    let mut old = 0u32;
-    // SAFETY: the allocation above.
-    unsafe {
-        VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), stubs as *const _, bytes);
-    }
-    for (i, &(target, end, _)) in functions.iter().enumerate() {
-        // SAFETY: a whole function of mapped code, by contract; the detour
-        // displaces whole instructions with no branch among them and none
-        // into them, found by decoding.
-        let placed = unsafe {
-            match displaced(target, end) {
-                Some((bytes, relative)) => detour(target, &bytes, &relative, stubs + i * STUB, &entries[i].original),
-                None => Err(DetourError::OtherCode(target)),
-            }
-        };
-        if let Err(e) = placed {
-            failed.push((target, e));
-        }
-    }
-    failed
+    let place = |target: usize, end: usize, dirty: u32| {
+        let entry: &'static Entry = Box::leak(Box::new(Entry { original: AtomicUsize::new(0), dirty }));
+        let stub = code::jump_with(Load::R11, std::ptr::from_ref(entry) as usize, larp_replay_thunk as *const () as usize);
+        // SAFETY: a whole function of mapped code, by contract.
+        unsafe { detour_found(target, end, POOL.place(target, &stub)?, &entry.original) }
+    };
+    functions.iter().filter_map(|&(target, end, dirty)| place(target, end, dirty).err().map(|e| (target, e))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Held by a test that sets the number of added slots.
+    static COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn replay_passes_use_the_count_captured_by_begin() {
+        let _alone = COUNT.lock().unwrap_or_else(|e| e.into_inner());
         let previous_count = ADDED_COUNT.swap(2, Ordering::Relaxed);
         let previous_snapshot = ADDED_SNAPSHOT.with(|snapshot| snapshot.replace(0));
 
@@ -466,5 +438,73 @@ mod tests {
 
         assert_eq!(captured, 2);
         assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
+    }
+
+    thread_local! {
+        /// The flag and the index byte, in our own image's TLS block here.
+        static BYTES: Cell<[u8; 2]> = const { Cell::new([0, 9]) };
+        /// The bytes, and the arguments but the first, of every run.
+        static RUNS: std::cell::RefCell<Vec<([u8; 2], [f64; 7])>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Arguments in registers of both kinds and on the stack; spoils its
+    /// own stack arguments, so each run must get them afresh.
+    extern "C" fn setter(a: u64, b: f64, c: u64, d: f64, e: u64, mut f: f64, g: u64, h: u64) -> f64 {
+        RUNS.with_borrow_mut(|runs| runs.push((BYTES.get(), [b, c as f64, d, e as f64, f, g as f64, h as f64])));
+        std::hint::black_box(&mut f);
+        f = 0.0;
+        std::hint::black_box(&mut f);
+        a as f64 + RUNS.with_borrow(Vec::len) as f64
+    }
+
+    /// The whole thunk: off a recording thread the function runs once for
+    /// each added slot, then as called; on one, only as called. One test,
+    /// since the slots are the process's.
+    #[test]
+    fn a_detoured_function_runs_for_the_added_slots_and_then_as_called() {
+        let _alone = COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        // Our own image's TLS index, and where in its block the bytes are.
+        let index = crate::threads::own_tls_index();
+        replay_bytes(index, 0, 0);
+        let at = BYTES.with(|bytes| bytes.as_ptr() as usize).checked_sub(block()).expect("in our image's block");
+        replay_bytes(index, at, at + 1);
+        replay_for(&[5, 6, 7]);
+
+        // push rbx; sub rsp, 0x40; the four stack arguments passed on;
+        // call [rip + setter]; add rsp, 0x40; pop rbx; ret
+        let mut code = vec![0x53, 0x48, 0x83, 0xEC, 0x40];
+        for i in 0..4u8 {
+            code.extend([0x48, 0x8B, 0x84, 0x24, 0x70 + 8 * i, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 0x20 + 8 * i]);
+        }
+        code.extend([0xFF, 0x15, 6, 0, 0, 0, 0x48, 0x83, 0xC4, 0x40, 0x5B, 0xC3]);
+        let end = code.len();
+        code.extend((setter as *const () as u64).to_le_bytes());
+        let make = || POOL.place(setter as *const () as usize, &code).unwrap();
+        let (again, marks) = (make(), make());
+        // SAFETY: the two functions above, not running.
+        assert!(unsafe { replay_install(&[(again, again + end, 0), (marks, marks + end, 0x40)]) }.is_empty());
+        // SAFETY: they pass their arguments on to `setter`.
+        let [again, marks]: [extern "C" fn(u64, f64, u64, f64, u64, f64, u64, u64) -> f64; 2] = unsafe { std::mem::transmute([again, marks]) };
+        let rest = [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+
+        assert_eq!(again(100, 2.0, 3, 4.0, 5, 6.0, 7, 8), 104.0);
+        assert_eq!(RUNS.take(), [([1, 5], rest), ([1, 6], rest), ([1, 7], rest), ([0, 9], rest)]);
+        assert_eq!((BYTES.get(), DEPTH.get()), ([0, 9], 0));
+
+        BYTES.set([1, 2]);
+        assert_eq!(again(100, 2.0, 3, 4.0, 5, 6.0, 7, 8), 101.0);
+        assert_eq!(RUNS.take(), [([1, 2], rest)]);
+        BYTES.set([0, 9]);
+
+        // One that marks: run once, its bits set in the added slots' words.
+        let words: [[std::sync::atomic::AtomicU32; 10]; 3] = Default::default();
+        replay_dirty(std::array::from_fn(|row| words[row].as_ptr() as usize));
+        assert_eq!(marks(100, 2.0, 3, 4.0, 5, 6.0, 7, 8), 101.0);
+        assert_eq!(RUNS.take(), [([0, 9], rest)]);
+        for row in &words {
+            let set: Vec<u32> = row.iter().map(|word| word.load(Ordering::Relaxed)).collect();
+            assert_eq!(set, [0, 0, 0, 0, 0, 0, 0x40, 0x40, 0x40, 0]);
+        }
+        replay_for(&[]);
     }
 }
