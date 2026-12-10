@@ -2,10 +2,10 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::io::{BufRead, BufReader, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
@@ -13,11 +13,14 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
+use crate::thunks::{self, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
     prepare,
 };
+
+/// `IMAGE_SCN_MEM_EXECUTE`: a section of code.
+pub(crate) const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
 /// A title image mapped into this process. A clone names the same mapping
 /// (no reference of its own): unload one copy only.
@@ -25,7 +28,7 @@ use crate::{
 pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
-    info: ImageInfo,
+    info: Arc<ImageInfo>,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -50,13 +53,16 @@ pub struct BindReport {
 }
 
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
+/// Its bytes are freed once written: Windows maps the file.
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
-pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+pub fn load(prepared: PreparedImage, dir: &Path) -> Result<LoadedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
+    let PreparedImage { info, bytes, .. } = prepared;
+    write_if_changed(&path, &bytes)?;
+    drop(bytes);
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
@@ -67,7 +73,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             "LoadLibraryExW({}) failed: {}{}",
             path.display(),
             std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
+            if info.has_relocations {
                 ""
             } else {
                 " (image has no relocations; its preferred base may be taken)"
@@ -77,7 +83,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     let loaded = LoadedImage {
         module,
         path,
-        info: prepared.info.clone(),
+        info: Arc::new(info),
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
@@ -152,8 +158,8 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
-    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    let prepared = prepare(original).with_context(|| format!("preparing {}", path.display()))?;
+    let image = load(prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
@@ -182,14 +188,49 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
+/// Puts `bytes` in the file at `path`, unless it holds them already. The
+/// file is replaced whole: no other process finds part of it.
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if holds(path, bytes).unwrap_or(false) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+    // Another process may be writing the same image.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        // A process that has the image mapped keeps the file from being
+        // replaced; it may be the one that just wrote these bytes.
+        if holds(path, bytes).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    written
+}
+
+/// Whether the file at `path` holds exactly `bytes`, read piece by piece.
+fn holds(path: &Path, mut bytes: &[u8]) -> std::io::Result<bool> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = BufReader::with_capacity(1 << 20, file.take(bytes.len() as u64 + 1));
+    loop {
+        let piece = file.fill_buf()?;
+        let len = piece.len();
+        if len == 0 {
+            return Ok(bytes.is_empty());
+        }
+        if bytes.get(..len) != Some(piece) {
+            return Ok(false);
+        }
+        bytes = &bytes[len..];
+        file.consume(len);
+    }
 }
 
 impl LoadedImage {
@@ -231,7 +272,6 @@ impl LoadedImage {
     ) -> Result<BindReport> {
         let mut report = BindReport::default();
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
-        let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
 
         // Delay-load slots are bound eagerly too, so the title's own
         // delay-load helper (which would ask the host) never runs.
@@ -250,31 +290,16 @@ impl LoadedImage {
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
-                        unresolved.push((entry.iat_slot_rva, &module.dll, &entry.symbol));
+                        let (dll, symbol) = (module.dll.clone(), entry.symbol.to_string());
+                        let stub = thunks::stub(self.base(), &dll, &symbol, policy)?;
+                        slots.push((entry.iat_slot_rva, stub));
+                        report.missing.push(MissingImport { dll, symbol });
                     }
                 }
             }
         }
 
-        if !unresolved.is_empty() {
-            let mut block = ThunkBlock::new(unresolved.len())?;
-            for (slot, dll, symbol) in unresolved {
-                let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
-                    dll: dll.to_owned(),
-                    symbol: symbol.to_string(),
-                    policy,
-                    calls: AtomicU64::new(0),
-                }));
-                slots.push((slot, block.emit(site)?));
-                report.missing.push(MissingImport {
-                    dll: site.dll.clone(),
-                    symbol: site.symbol.clone(),
-                });
-            }
-            block.seal()?;
-        }
-
-        self.write_slots(&slots)?;
+        self.write_slots(&mut slots)?;
         Ok(report)
     }
 
@@ -289,7 +314,9 @@ impl LoadedImage {
             .iter()
             .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
-            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
+            .find(
+                |e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)),
+            )?;
         let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
         // SAFETY: the parser only yields slots inside the image, which are
         // readable once mapped.
@@ -304,12 +331,11 @@ impl LoadedImage {
         let Some((rva, original)) = self.bound_import(dll, symbol) else {
             return Ok(None);
         };
-        self.write_slots(&[(rva, hook)])?;
+        self.write_slots(&mut [(rva, hook)])?;
         Ok(Some(original))
     }
 
     fn in_code(&self, rva: u32, len: u32) -> Option<bool> {
-        const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
         let end = rva.checked_add(len)?;
         self.info
             .sections
@@ -363,28 +389,35 @@ impl LoadedImage {
     /// # Safety
     /// No title thread runs yet.
     pub unsafe fn write_pointer(&self, rva: u32, pointer: usize) -> Result<(), SlotError> {
-        let slot = self.pointer_slot(rva)?;
-        unsafe { write_slot(slot, rva, pointer) }
+        self.pointer_slot(rva)?;
+        self.write_slots(&mut [(rva, pointer)])
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
-    fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
+    /// Writes each address into its 8-byte slot of the image, page by page:
+    /// import tables can sit in sections with different protections
+    /// (delay-load tables in `.didat`), and each page gets its own back.
+    fn write_slots(&self, slots: &mut [(u32, usize)]) -> Result<(), SlotError> {
+        const PAGE: u32 = 0x1000;
+        slots.sort_by_key(|slot| slot.0);
+        for page in slots.chunk_by(|a, b| a.0 / PAGE == b.0 / PAGE) {
+            let (first, last) = (page[0].0, page[page.len() - 1].0);
+            let start = (self.base() + first as usize) as *const c_void;
+            let len = (last - first) as usize + 8;
             let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
+            // SAFETY: the slots are the parser's or `pointer_slot`'s, which
+            // are inside the image and 8-byte aligned.
+            if unsafe { VirtualProtect(start, len, PAGE_READWRITE, &mut old) } == 0 {
+                return Err(SlotError::Unwritable {
+                    rva: first,
+                    error: std::io::Error::last_os_error(),
+                });
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
+            for &(rva, address) in page {
+                // SAFETY: as above, and writable now.
+                unsafe { ((self.base() + rva as usize) as *mut usize).write_volatile(address) };
+            }
             // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            unsafe { VirtualProtect(start, len, old, &mut old) };
         }
         Ok(())
     }
@@ -534,16 +567,43 @@ pub enum SlotError {
     Unwritable { rva: u32, error: std::io::Error },
 }
 
-unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
-    let mut old = 0;
-    if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-        return Err(SlotError::Unwritable {
-            rva,
-            error: std::io::Error::last_os_error(),
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_is_written_once_and_again_when_it_differs() {
+        let dir = std::env::temp_dir().join(format!("larp-loader-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("larp-image-0.dll");
+        // Longer than a piece, so the last byte is in the second one.
+        let mut bytes = vec![7u8; (1 << 20) + 5];
+        assert!(holds(&path, &bytes).is_err());
+        write_if_changed(&path, &bytes).unwrap();
+        assert!(holds(&path, &bytes).unwrap());
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            written
+        );
+
+        *bytes.last_mut().unwrap() = 8;
+        assert!(!holds(&path, &bytes).unwrap());
+        write_if_changed(&path, &bytes).unwrap();
+        assert!(holds(&path, &bytes).unwrap());
+        assert!(!holds(&path, &bytes[1..]).unwrap());
+        // Nothing but the copy is left, and nothing when it cannot be put
+        // in place (here: over a folder).
+        let blocked = dir.join("blocked.dll");
+        std::fs::create_dir_all(blocked.join("in the way")).unwrap();
+        assert!(write_if_changed(&blocked, &bytes).is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["blocked.dll", "larp-image-0.dll"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
-    unsafe { slot.write_volatile(value) };
-    let mut ignored = 0;
-    unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-    Ok(())
 }

@@ -10,14 +10,16 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
 
+use std::ops::Range;
 use std::ptr::null_mut;
+
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -26,7 +28,10 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
+use crate::console_insn::gpr;
+
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
@@ -124,228 +129,6 @@ const FATAL: [i32; 6] = [
     EXCEPTION_BREAKPOINT,
 ];
 
-/// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
-/// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
-/// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
-/// a spin loop around them works with mwaitx as a yield.
-unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's bytes are readable, as the CPU just fetched them.
-    unsafe {
-        let record = &*(*info).ExceptionRecord;
-        let context = &mut *(*info).ContextRecord;
-        if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
-            return false;
-        }
-        let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
-            _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
-                    // A whole write-back loop in one exception (see `clwb_loop`).
-                    let limit = *gpr(context, pass.limit);
-                    let base = gpr(context, pass.base);
-                    *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
-                    } else {
-                        base.wrapping_add(64)
-                    };
-                    let flags = cmp_flags(*base, limit);
-                    context.EFlags = context.EFlags & !CMP_FLAGS | flags;
-                    context.Rip += pass.len as u64;
-                    return true;
-                }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
-                    // A write-back hint: the PC's memory is coherent, so it has nothing to do.
-                    context.Rip += len as u64;
-                    return true;
-                }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
-                    return false;
-                };
-                context.Rip += len as u64;
-                return true;
-            }
-        }
-        context.Rip += 3;
-    }
-    true
-}
-
-/// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
-        return None;
-    }
-    let modrm = code[at + 2];
-    let (mode, rm) = (modrm >> 6, modrm & 7);
-    if mode == 3 || (modrm >> 3) & 7 != 6 {
-        return None;
-    }
-    let mut len = at + 3;
-    let mut base = rm;
-    if rm == 4 {
-        base = code[len] & 7;
-        len += 1;
-    }
-    len += match mode {
-        0 if rm == 5 || (rm == 4 && base == 5) => 4,
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    Some(len)
-}
-
-/// A `clwb` write-back loop as the title's compilers build it, one cache line a
-/// pass (`base` and `limit` any registers):
-///
-/// ```text
-/// top: clwb [base]
-///      add  base, 0x40
-///      cmp  base, limit
-///      jbe  top
-/// ```
-///
-/// An exception costs about a microsecond and the title writes back whole
-/// buffers this way while it loads, so the loop is done in one: `clwb` has
-/// nothing to do on the PC, `base` ends past `limit` as the last pass leaves it.
-struct ClwbLoop {
-    base: u8,
-    limit: u8,
-    /// Bytes from `clwb` to the instruction after `jbe`.
-    len: usize,
-}
-
-fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
-    // clwb [base]: 66 [40|41] 0f ae, ModRM mod 00, reg 6, no SIB or displacement.
-    let (rex, at) = match code.get(1)? {
-        0x40 | 0x41 => (code[1], 2),
-        _ => (0, 1),
-    };
-    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
-        return None;
-    }
-    let modrm = *code.get(at + 2)?;
-    let rm = modrm & 7;
-    if modrm >> 6 != 0 || (modrm >> 3) & 7 != 6 || rm == 4 || rm == 5 {
-        return None;
-    }
-    let base = rm | (rex & 1) << 3;
-    // add base, 0x40: REX.W(+B) 83 /0 ib.
-    let add = at + 3;
-    if *code.get(add..add + 4)? != [0x48 | base >> 3, 0x83, 0xc0 | (base & 7), 0x40] {
-        return None;
-    }
-    // cmp base, limit: REX.W 39 /r with base in r/m.
-    let cmp = add + 4;
-    let &[cmp_rex @ 0x48..=0x4f, 0x39, cmp_modrm] = code.get(cmp..cmp + 3)? else {
-        return None;
-    };
-    if cmp_modrm >> 6 != 3 || (cmp_modrm & 7 | (cmp_rex & 1) << 3) != base {
-        return None;
-    }
-    let limit = (cmp_modrm >> 3) & 7 | (cmp_rex & 4) << 1;
-    // jbe top.
-    let jump = cmp + 3;
-    let len = jump + 2;
-    if *code.get(jump)? != 0x76 || i64::from(*code.get(jump + 1)? as i8) != -(len as i64) {
-        return None;
-    }
-    (limit != base).then_some(ClwbLoop { base, limit, len })
-}
-
-/// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
-    match n & 15 {
-        0 => &mut context.Rax,
-        1 => &mut context.Rcx,
-        2 => &mut context.Rdx,
-        3 => &mut context.Rbx,
-        4 => &mut context.Rsp,
-        5 => &mut context.Rbp,
-        6 => &mut context.Rsi,
-        7 => &mut context.Rdi,
-        8 => &mut context.R8,
-        9 => &mut context.R9,
-        10 => &mut context.R10,
-        11 => &mut context.R11,
-        12 => &mut context.R12,
-        13 => &mut context.R13,
-        14 => &mut context.R14,
-        _ => &mut context.R15,
-    }
-}
-
-/// The status flags `cmp a, b` leaves (CF, PF, AF, ZF, SF, OF) as `EFLAGS` bits.
-fn cmp_flags(a: u64, b: u64) -> u32 {
-    let r = a.wrapping_sub(b);
-    u32::from(a < b)
-        | u32::from((r as u8).count_ones().is_multiple_of(2)) << 2
-        | (((a ^ b ^ r) >> 4) as u32 & 1) << 4
-        | u32::from(r == 0) << 6
-        | ((r >> 63) as u32) << 7
-        | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
-}
-const CMP_FLAGS: u32 = 0x8d5;
-
-/// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
-    } else {
-        (0, 1)
-    };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
-        return None;
-    }
-    let modrm = b(at + 2);
-    if modrm >> 6 != 3 {
-        return None;
-    }
-    let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
-    let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
-    let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
-    } else {
-        // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
-        ((f as u8, (f >> 8) as u8), at + 3)
-    };
-    let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
-    let bits = if n == 0 { 64 } else { n };
-    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    if prefix == 0x66 {
-        // extrq: register form takes its fields from src, works on dst.
-        if immediate && (modrm >> 3) & 7 != 0 {
-            return None;
-        }
-        let target = if immediate { src } else { dst };
-        xmm[target].Low = (xmm[target].Low >> at_bit) & mask;
-    } else {
-        let value = (xmm[src].Low & mask) << at_bit;
-        xmm[dst].Low = xmm[dst].Low & !(mask << at_bit) | value;
-    }
-    Some(len)
-}
-
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -356,21 +139,17 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passed a non-null exception record above.
-    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
-        // SAFETY: the faulting thread's context, for the exception being dispatched.
-        let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
-        if r != 0 {
-            return r;
-        }
-    }
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { emulate_amd_only(info) } {
-        return -1; // EXCEPTION_CONTINUE_EXECUTION
-    }
+    // SAFETY: the system passed a non-null record and context, for the
+    // exception being dispatched on this thread.
+    let (code, context) =
+        unsafe { ((*pointers.ExceptionRecord).ExceptionCode, &mut *pointers.ContextRecord) };
+    // An instruction of the console's processor that this one lacks: the
+    // title goes on behind it.
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+    if code == EXCEPTION_ILLEGAL_INSTRUCTION && unsafe { crate::console_insn::emulate(context) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if FATAL.contains(&code) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
         // SAFETY: as above.
@@ -737,7 +516,7 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames);
+    walk(context, low..high, |value| value, &mut frames);
     frames
 }
 
@@ -745,10 +524,30 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
-/// [`unwind`] for any thread of the process, its stack being `low..high`;
-/// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
-/// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+/// [`unwind`] for another thread, over a copy of its stack: `copy` holds the
+/// bytes from `context.Rsp` up (`len` of them, then zeros), taken while the
+/// thread was suspended. Every address the unwind data makes it read is
+/// then in the copy, never in a live stack the thread may have grown or
+/// left (walking live threads read reserved stack pages and faulted).
+/// Registers that point into the copied range are moved into the copy.
+///
+/// Pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
+/// has that capacity.
+pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+    let (stack, start) = (context.Rsp, copy.as_ptr() as u64);
+    let moved = |value: u64| match value.checked_sub(stack) {
+        Some(offset) if offset < len as u64 => start + offset,
+        _ => value,
+    };
+    walk(context, start as usize..start as usize + len, moved, frames);
+}
+
+/// Walks up from `context`, whose stack can be read in `stack`. `moved` says
+/// where in it a register's value points.
+fn walk(context: CONTEXT, stack: Range<usize>, moved: impl Fn(u64) -> u64, frames: &mut Vec<u64>) {
+    // The registers a function keeps for its caller, and rsp, as unwind
+    // data numbers them: what it reads the stack through.
+    const KEPT: [usize; 9] = [3, 4, 5, 6, 7, 12, 13, 14, 15];
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -756,17 +555,22 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     let context = &mut aligned.0;
     frames.push(context.Rip);
     while frames.len() < MAX_FRAMES {
+        for register in KEPT {
+            if let Some(value) = gpr(context, register) {
+                *value = moved(*value);
+            }
+        }
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if rsp < stack.start || rsp + 8 > stack.end {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            // SAFETY: `rsp` is inside the stack.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
             // A function that keeps a frame register is unwound through it:
@@ -781,14 +585,17 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
                 (info as *const u8).add(3).read() & 0x0F
             };
-            if frame_register != 0 {
-                let value = register(context, frame_register) as usize;
-                if value < low || value >= high {
+            if frame_register != 0
+                && let Some(value) = gpr(context, usize::from(frame_register))
+            {
+                *value = moved(*value);
+                if !stack.contains(&(*value as usize)) {
                     break;
                 }
             }
             let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy.
+            // SAFETY: `entry` belongs to `image`; the context is our copy,
+            // and what it reads the stack through points into `stack`.
             unsafe {
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
@@ -801,122 +608,6 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                     null_mut(),
                 )
             };
-        }
-        if context.Rip == 0 {
-            break;
-        }
-        frames.push(context.Rip);
-    }
-}
-
-/// The general register an unwind code numbers `n` (0 rax .. 15 r15).
-fn register(context: &CONTEXT, n: u8) -> u64 {
-    match n {
-        1 => context.Rcx,
-        2 => context.Rdx,
-        3 => context.Rbx,
-        4 => context.Rsp,
-        5 => context.Rbp,
-        6 => context.Rsi,
-        7 => context.Rdi,
-        8 => context.R8,
-        9 => context.R9,
-        10 => context.R10,
-        11 => context.R11,
-        12 => context.R12,
-        13 => context.R13,
-        14 => context.R14,
-        15 => context.R15,
-        _ => context.Rax,
-    }
-}
-
-/// [`unwind_into`] over a copy of a thread's stack: `copy` holds the bytes
-/// from `context.Rsp` up (`len` of them, then zeros), taken while the
-/// thread was suspended. Every address the unwind data makes it read is
-/// then in the copy, never in a live stack the thread may have grown or
-/// left (walking live threads read reserved stack pages and faulted).
-/// Registers that point into the copied range are moved into the copy; a
-/// frame register that points elsewhere ends the walk.
-pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
-    let mut aligned = Aligned16(context);
-    let context = &mut aligned.0;
-    frames.push(context.Rip);
-    let (real_lo, buf_lo) = (context.Rsp as usize, copy.as_ptr() as usize);
-    let (real_hi, buf_hi) = (real_lo + len, buf_lo + len);
-    let moved = |x: u64| -> u64 {
-        let x = x as usize;
-        (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
-    };
-    let move_all = |c: &mut CONTEXT| {
-        for r in [
-            &mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14,
-            &mut c.R15,
-        ] {
-            *r = moved(*r);
-        }
-    };
-    context.Rsp = buf_lo as u64;
-    move_all(context);
-    while frames.len() < MAX_FRAMES {
-        let rsp = context.Rsp as usize;
-        if rsp < buf_lo || rsp + 8 > buf_hi {
-            break;
-        }
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
-        if entry.is_null() {
-            // SAFETY: `rsp` is inside the copy.
-            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
-            context.Rsp += 8;
-        } else {
-            // SAFETY: as in `unwind_into`.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
-            };
-            if frame_register != 0 {
-                let register = match frame_register {
-                    1 => &mut context.Rcx,
-                    2 => &mut context.Rdx,
-                    3 => &mut context.Rbx,
-                    5 => &mut context.Rbp,
-                    6 => &mut context.Rsi,
-                    7 => &mut context.Rdi,
-                    8 => &mut context.R8,
-                    9 => &mut context.R9,
-                    10 => &mut context.R10,
-                    11 => &mut context.R11,
-                    12 => &mut context.R12,
-                    13 => &mut context.R13,
-                    14 => &mut context.R14,
-                    15 => &mut context.R15,
-                    _ => break,
-                };
-                *register = moved(*register);
-                let at = *register as usize;
-                if at < buf_lo || at >= buf_hi {
-                    break;
-                }
-            }
-            let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy and
-            // its stack registers point into `copy`, whose zeros after `len`
-            // take reads past the frames copied.
-            unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    context.Rip,
-                    entry,
-                    context,
-                    &mut data,
-                    &mut frame,
-                    null_mut(),
-                )
-            };
-            move_all(context);
         }
         if context.Rip == 0 {
             break;
@@ -1167,40 +858,40 @@ mod handler_record_tests {
 }
 
 #[cfg(test)]
-mod clwb_loop_tests {
+mod unwind_tests {
     use super::*;
-    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureContext;
 
-    #[repr(align(32))]
-    struct AlignedCode([u8; 32]);
-
-    #[repr(align(16))]
-    struct AlignedContext(CONTEXT);
+    /// The walk over a copy of the stack names the same frames as the walk
+    /// over the stack itself, this function's first.
+    #[inline(never)]
+    fn walk_both_ways() -> (Vec<u64>, Vec<u64>) {
+        // SAFETY: zeroed is a valid CONTEXT, which the call fills.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        // SAFETY: an aligned context of ours.
+        unsafe { RtlCaptureContext(&mut context.0) };
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: writes the current thread's stack bounds.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        let live = unwind(context.0);
+        let rsp = context.0.Rsp as usize;
+        let mut copy: Vec<u128> = vec![0; (high - rsp) / 16 + 64];
+        let len = high - rsp;
+        // SAFETY: the used part of this thread's stack, into a buffer that
+        // holds it; the buffer read as bytes.
+        let copy = unsafe {
+            std::ptr::copy_nonoverlapping(rsp as *const u8, copy.as_mut_ptr().cast::<u8>(), len);
+            std::slice::from_raw_parts(copy.as_ptr().cast::<u8>(), copy.len() * 16)
+        };
+        let mut copied = Vec::with_capacity(MAX_FRAMES);
+        unwind_copy(context.0, copy, len, &mut copied);
+        (live, copied)
+    }
 
     #[test]
-    fn clwb_loop_does_not_overflow_near_u64_max() {
-        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
-        let mut code = AlignedCode([0u8; 32]);
-        let loop_bytes = [
-            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
-        ];
-        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
-
-        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
-        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
-
-        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
-        ctx.0.Rip = code.0.as_ptr() as u64;
-        ctx.0.Rax = 0;
-        ctx.0.Rdx = u64::MAX - 63;
-
-        let mut ptrs = EXCEPTION_POINTERS {
-            ExceptionRecord: &mut record,
-            ContextRecord: &mut ctx.0,
-        };
-
-        assert!(unsafe { emulate_amd_only(&mut ptrs) });
-        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
-        assert_eq!(ctx.0.Rax, 0);
+    fn a_stack_and_its_copy_name_the_same_frames() {
+        let (live, copied) = walk_both_ways();
+        assert!(live.len() > 3, "{live:x?}");
+        assert_eq!(live, copied);
     }
 }

@@ -5,47 +5,38 @@
 //! to a thunk. The thunk keeps the return address aside, puts its own
 //! second half in its place and jumps to the function the title called,
 //! which so runs with the argument registers (rcx, rdx, r8, r9, r10, xmm0
-//! to xmm3) and the stack exactly as the title set them. When it returns, the thunk calls what was asked for, with the
-//! first argument (rcx) the function was called with, and returns to the
-//! title with the function's rax and xmm0. While the function runs, a walk
-//! of the thread's stack is wrong above it: the address it returns to is
-//! no function's.
+//! to xmm3) and the stack exactly as the title set them. When it returns,
+//! the thunk calls what was asked for, with the first argument (rcx) the
+//! function was called with, and returns to the title with the function's
+//! rax and xmm0. While the function runs, a walk of the thread's stack is
+//! wrong above it: the address it returns to is no function's.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-use crate::detour::{DetourError, call_site};
+use crate::code::{self, Load, POOL};
+use crate::detour::{DetourError, call_site, check};
 
 /// A site: the function its call named, and what runs after it (with the
-/// call's rcx and the site's cookie).
-#[derive(Clone, Copy)]
+/// call's rcx and the site's cookie). Never freed: its stub holds its
+/// address, so a call finds it without a lock.
 struct Site {
     callee: usize,
     after: fn(usize, usize),
     cookie: usize,
 }
 
-static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
-
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
-    static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static UNDER_WAY: RefCell<Vec<(&'static Site, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
+extern "C" fn enter(site: &'static Site, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
+    site.callee
 }
 
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
     (site.after)(first, site.cookie);
     back
 }
@@ -110,31 +101,68 @@ larp_after_thunk:
 /// `old`; the function it names returns to its caller (no jump out past
 /// it, no exception through it); no title code runs yet.
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
-    const STUB: usize = 24;
+    // SAFETY: mapped code, by contract.
+    unsafe { check(target, old) }?;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
-    let site = {
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
-        sites.len() - 1
-    };
-    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
-    let mut code = [0xCCu8; STUB];
-    code[..2].copy_from_slice(&[0x49, 0xBB]);
-    code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
-    code[10..12].copy_from_slice(&[0x48, 0xB8]);
-    code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
-    code[20..22].copy_from_slice(&[0xFF, 0xE0]);
-    // SAFETY: a fresh allocation of ours, written and then made executable;
-    // the call is replaced as `call_site` requires, by contract.
-    unsafe {
-        let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
-        if stub == 0 {
-            return Err(DetourError::NoRoom(target));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
-        FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
-        call_site(target, old, stub)
+    let site: &'static Site = Box::leak(Box::new(Site { callee, after, cookie }));
+    let stub = code::jump_with(Load::R11, std::ptr::from_ref(site) as usize, larp_after_thunk as *const () as usize);
+    // SAFETY: by contract.
+    unsafe { call_site(target, old, POOL.place(target, &stub)?) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RAN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// Six arguments of both kinds, so a register or stack word the thunk
+    /// lost shows; calls itself through `again` to nest.
+    extern "C" fn callee(a: u64, b: f64, c: u64, d: f64, e: u64, again: Option<extern "C" fn(u64, f64, u64, f64, u64, usize) -> f64>) -> f64 {
+        let inner = again.map_or(0.0, |f| f(a + 1, b, c, d, e, 0));
+        a as f64 + b * 10.0 + c as f64 * 100.0 + d * 1000.0 + e as f64 * 10000.0 + inner
+    }
+
+    fn ran(first: usize, cookie: usize) {
+        RAN.lock().unwrap().push((first, cookie));
+    }
+
+    #[test]
+    fn the_call_gets_its_arguments_and_the_caller_its_result() {
+        let to = callee as *const () as usize;
+        // sub rsp, 0x38; mov rax, [rsp + 0x60]; mov [rsp + 0x20], rax;
+        // mov rax, [rsp + 0x68]; mov [rsp + 0x28], rax; call callee;
+        // add rsp, 0x38; ret
+        let mut code = vec![0x48, 0x83, 0xEC, 0x38];
+        code.extend([0x48, 0x8B, 0x44, 0x24, 0x60, 0x48, 0x89, 0x44, 0x24, 0x20]);
+        code.extend([0x48, 0x8B, 0x44, 0x24, 0x68, 0x48, 0x89, 0x44, 0x24, 0x28]);
+        let call = code.len();
+        code.extend([0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3]);
+        let mut old = [0xE8; 5];
+        let at = POOL
+            .place_with(to, code.len(), |at| {
+                old[1..].copy_from_slice(&code::rel32(at + call + 5, to).unwrap().to_le_bytes());
+                code[call..call + 5].copy_from_slice(&old);
+                Ok(code)
+            })
+            .unwrap();
+        // SAFETY: the function above, which passes its arguments on.
+        let f: extern "C" fn(u64, f64, u64, f64, u64, usize) -> f64 = unsafe { std::mem::transmute(at) };
+        assert_eq!(f(1, 2.0, 3, 4.0, 5, 0), 54321.0);
+
+        let other = [0xE8, 1, 2, 3, 4];
+        // SAFETY: our code, not running; refused, so unchanged.
+        assert!(matches!(unsafe { call_after(at + call, &other, ran, 7) }, Err(DetourError::OtherCode(_))));
+        assert_eq!(f(1, 2.0, 3, 4.0, 5, 0), 54321.0);
+        assert!(RAN.lock().unwrap().is_empty());
+
+        // SAFETY: our code, not running.
+        unsafe { call_after(at + call, &old, ran, 7) }.unwrap();
+        assert_eq!(f(1, 2.0, 3, 4.0, 5, 0), 54321.0);
+        assert_eq!(*RAN.lock().unwrap(), [(1, 7)]);
+        // A call under way inside another: the inner one ends first.
+        assert_eq!(f(1, 2.0, 3, 4.0, 5, at), 54321.0 + 54322.0);
+        assert_eq!(*RAN.lock().unwrap(), [(1, 7), (2, 7), (1, 7)]);
     }
 }

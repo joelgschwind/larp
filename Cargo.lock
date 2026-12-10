@@ -303,6 +303,7 @@ dependencies = [
  "larp-core",
  "larp-pe",
  "larp-tracy",
+ "memchr",
  "thiserror",
  "tracing",
  "windows-sys",

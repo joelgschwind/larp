@@ -13,31 +13,30 @@
 //! The handler runs very often: the title zeroes memory with a `clzero` loop
 //! all through a frame, one exception per 64-byte line. So that loop is
 //! recognised and done whole in one exception, and Windows is asked as little
-//! as possible. Whether memory may be written is asked once per region and
+//! as possible. How far a loop may write is asked once per region and
 //! remembered per thread ([`Regions`]): a `VirtualQuery` walks the pages of
 //! the region it answers for and takes milliseconds in the title's large
 //! heaps. Whether the page after the faulting instruction's may be read, once
 //! per instruction address ([`Answers`]). Nothing on the path of every
 //! exception allocates or blocks.
 //!
-//! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
-//! Windows interface; the rest is compiled for Windows only.
+//! A `clwb` (a write-back hint: the PC's memory is coherent, so it has
+//! nothing to do) is replaced by a jump over it, so it faults once. Where it
+//! cannot be, a loop of them is done in one exception too: the title writes
+//! whole buffers back that way while it loads.
 
-use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
-#[cfg(windows)]
+use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Instruction, OpKind, Register};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-#[cfg(windows)]
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
-#[cfg(windows)]
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, M128A};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualQuery,
 };
-#[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumber};
+use windows_sys::Win32::System::Threading::GetCurrentProcessorNumber;
+
+use crate::code::Writable;
 
 /// The host's page size: the faulting instruction's page is readable, the
 /// next one need not be.
@@ -59,9 +58,6 @@ const REGION_USES: u32 = 4096;
 const ANSWER_USES: u32 = 4096;
 /// The lengths a `clwb` with a memory operand can have.
 const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
-/// The bytes left in the faulting instruction's page from which the caller
-/// tells a `clwb` (it reads no further than the page).
-const CALLER_READS: u64 = 15;
 /// The emulated count from which every power of two is reported.
 const REPORT_FROM: u64 = 1 << 16;
 
@@ -86,6 +82,8 @@ enum Op {
     /// register's number.
     ZeroLoop {
         limit: usize,
+        /// The address after the `clzero` itself.
+        after: u64,
     },
     Rdpru,
     /// `rdpid`, into the general register of this number.
@@ -94,10 +92,9 @@ enum Op {
     },
     Monitorx,
     Mwaitx,
-    /// `clwb`. `plain`: encoded as the caller's own handling knows it (`66`,
-    /// a REX prefix or none, `0F AE`).
+    /// `clwb`, and the write-back loop it begins, if it does.
     Clwb {
-        plain: bool,
+        pass: Option<WriteBack>,
     },
     /// SSE4a `extrq` on XMM register `dst`.
     Extrq {
@@ -115,6 +112,16 @@ enum Op {
     /// resumes at the same address. Only the jump that function writes
     /// counts: two bytes, to the end of an instruction a `clwb` can be.
     Replaced,
+}
+
+/// A write-back loop as the title's compilers build it, one line a pass:
+/// `clwb [base]`, `add base, 40h`, `cmp base, limit`, `jbe` back to the
+/// `clwb`. The two registers' numbers, and the address after the `jbe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WriteBack {
+    base: usize,
+    limit: usize,
+    end: u64,
 }
 
 /// Where an `extrq` or `insertq` takes its field's length and index from.
@@ -165,10 +172,10 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
     let next = ins.next_ip();
     let xmm = |i: u32| xmm_number(ins.op_register(i));
     let op = match ins.code() {
-        Code::Clzeroq => match zero_loop(&mut decoder, ip) {
+        Code::Clzeroq => match line_loop(&mut decoder, ip, Register::RAX, is_jb) {
             Tail::Loop { limit, end } => {
                 return Decoded {
-                    op: Some(Op::ZeroLoop { limit }),
+                    op: Some(Op::ZeroLoop { limit, after: next }),
                     next: end,
                     short: false,
                 };
@@ -188,10 +195,7 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         Code::Monitorxq | Code::Monitorxd => Some(Op::Monitorx),
         Code::Mwaitx => Some(Op::Mwaitx),
         Code::Clwb_m8 if ins.op0_kind() == OpKind::Memory => Some(Op::Clwb {
-            plain: matches!(
-                bytes,
-                [0x66, 0x0f, 0xae, ..] | [0x66, 0x40..=0x4f, 0x0f, 0xae, ..]
-            ),
+            pass: write_back(&ins, &mut decoder, ip),
         }),
         Code::Extrq_xmm_imm8_imm8 => xmm(0).map(|dst| Op::Extrq {
             dst,
@@ -250,9 +254,10 @@ enum Tail {
     Short,
 }
 
-/// Whether the instructions after the `clzero` at `at` (the decoder is past
-/// it) are the rest of the zeroing loop.
-fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
+/// Whether the instructions after the one at `at` (the decoder is past it)
+/// are the rest of a loop over lines: `add base, 40h`, `cmp base, limit`,
+/// and the branch `back` names, to `at`.
+fn line_loop(decoder: &mut Decoder<'_>, at: u64, base: Register, back: fn(Code) -> bool) -> Tail {
     // Each step decodes one instruction and checks it; the bytes running out
     // at any step leave the answer open.
     let mut next = || {
@@ -266,7 +271,7 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
         add.code(),
         Code::Add_rm64_imm8 | Code::Add_rm64_imm32 | Code::Add_RAX_imm32
     ) && add.op0_kind() == OpKind::Register
-        && add.op0_register() == Register::RAX
+        && add.op0_register() == base
         && add.try_immediate(1).is_ok_and(|v| v == LINE);
     if !adds {
         return Tail::Not;
@@ -278,23 +283,60 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
         Code::Cmp_rm64_r64 | Code::Cmp_r64_rm64
             if cmp.op0_kind() == OpKind::Register
                 && cmp.op1_kind() == OpKind::Register
-                && cmp.op0_register() == Register::RAX
-                && cmp.op1_register() != Register::RAX =>
+                && cmp.op0_register() == base
+                && cmp.op1_register() != base =>
         {
             gpr_number(cmp.op1_register())
         }
         _ => None,
     };
     let Some(limit) = limit else { return Tail::Not };
-    let Some(jb) = next() else { return Tail::Short };
-    if matches!(jb.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64) && jb.near_branch_target() == at {
+    let Some(branch) = next() else {
+        return Tail::Short;
+    };
+    if back(branch.code()) && branch.near_branch_target() == at {
         Tail::Loop {
             limit,
-            end: jb.next_ip(),
+            end: branch.next_ip(),
         }
     } else {
         Tail::Not
     }
+}
+
+fn is_jb(code: Code) -> bool {
+    matches!(code, Code::Jb_rel8_64 | Code::Jb_rel32_64)
+}
+
+fn is_jbe(code: Code) -> bool {
+    matches!(code, Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
+}
+
+/// The loop that the `clwb` `ins` at `at` (the decoder is past it) begins.
+/// One that runs past the decoded bytes is not told from other code: its
+/// `clwb` is stepped over like any.
+fn write_back(ins: &Instruction, decoder: &mut Decoder<'_>, at: u64) -> Option<WriteBack> {
+    let base = ins.memory_base();
+    if ins.memory_index() != Register::None || ins.memory_displacement64() != 0 {
+        return None;
+    }
+    let number = gpr_number(base)?;
+    match line_loop(decoder, at, base, is_jbe) {
+        Tail::Loop { limit, end } => Some(WriteBack {
+            base: number,
+            limit,
+            end,
+        }),
+        Tail::Not | Tail::Short => None,
+    }
+}
+
+/// A write-back loop's base register after its last pass: the first value
+/// above `limit`. A limit in the address space's last line has none (the
+/// processor would go round for ever): the loop ends where it wraps.
+fn write_back_end(base: u64, limit: u64) -> u64 {
+    let passes = limit.checked_sub(base).map_or(1, |span| span / LINE + 1);
+    base.wrapping_add(passes.wrapping_mul(LINE))
 }
 
 /// A 64-bit general register's number in the encoding (RAX 0 to R15 15).
@@ -473,38 +515,30 @@ impl Answers {
     }
 }
 
-#[cfg(windows)]
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
 }
 
 /// Exceptions handled (diagnostics).
-#[cfg(windows)]
 static EMULATED: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
-#[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
-#[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
-#[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]).
-#[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
-/// processor has and this one may lack. Returns -1
-/// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
-/// state the instruction would have left; 0 when it did not, `ctx`
+/// processor has and this one may lack. True when it did, `ctx` then holding
+/// the state the instruction would have left; false when it did not, `ctx`
 /// unchanged.
 ///
 /// # Safety
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
-#[cfg(windows)]
-pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> bool {
     let rip = ctx.Rip;
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
@@ -518,10 +552,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else { return false };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
-        return 0;
+        return false;
     }
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
@@ -539,15 +573,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             "console instructions"
         );
     }
-    -1
+    true
 }
 
-/// Does `op`'s work on `ctx`, `next` the address after it. False when it
-/// cannot be done (memory that may not be written), `ctx` then unchanged.
+/// Does `op`'s work on `ctx`, `next` the address after it. False for a
+/// register no context has, `ctx` then unchanged.
 ///
 /// # Safety
 /// As [`emulate`].
-#[cfg(windows)]
 unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
     match op {
         Op::Clzero { addr32 } => {
@@ -556,20 +589,21 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             } else {
                 ctx.Rax
             };
-            let line = address & !(LINE - 1);
-            if writable_end(line).is_none() {
-                return false;
-            }
-            // SAFETY: the line lies in a region Windows said is writable
-            // (lines are aligned, regions are whole pages).
-            unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
+            // SAFETY: the write the title's instruction makes.
+            unsafe { zero_line(address) };
         }
-        Op::ZeroLoop { limit } => {
+        Op::ZeroLoop { limit, after } => {
             let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
             // SAFETY: forwarded from the caller.
-            return unsafe { zero(ctx, limit, next) };
+            if unsafe { zero(ctx, limit, next) } {
+                return true;
+            }
+            // SAFETY: as for a `clzero` alone.
+            unsafe { zero_line(ctx.Rax) };
+            ctx.Rip = after;
+            return true;
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.
@@ -592,17 +626,22 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
         }
         Op::Monitorx => {}
         Op::Mwaitx => std::hint::spin_loop(),
-        Op::Clwb { plain } => {
+        Op::Clwb { pass } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
             let replaced = unsafe { jump_over(ctx.Rip, len) };
-            // One that stays faults at every execution, and the title
-            // writes whole buffers back with a loop of them: the caller
-            // does such a loop in one exception, so it is left to the
-            // caller wherever the caller knows it: in its plain encoding,
-            // with enough of the page left for the caller to read.
-            if !replaced && plain && PAGE - (ctx.Rip & (PAGE - 1)) >= CALLER_READS {
-                return false;
+            if let Some(WriteBack { base, limit, end }) = pass.filter(|_| !replaced) {
+                let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
+                    return false;
+                };
+                let Some(base) = gpr(ctx, base) else {
+                    return false;
+                };
+                *base = write_back_end(*base, limit);
+                let flags = cmp_flags(*base, limit);
+                ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
+                ctx.Rip = end;
+                return true;
             }
         }
         Op::Extrq { dst, field } => {
@@ -645,6 +684,17 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
     true
 }
 
+/// Zeroes the line of `address`, whatever Windows says of it: where the
+/// title may not write, this faults as its own instruction would, with the
+/// same address in the report.
+///
+/// # Safety
+/// The title's own instruction writes the line.
+unsafe fn zero_line(address: u64) {
+    // SAFETY: by contract.
+    unsafe { std::ptr::write_bytes((address & !(LINE - 1)) as *mut u8, 0, LINE as usize) };
+}
+
 /// The zeroing loop at `ctx.Rip`, `end` the address after its `jb`: runs
 /// it to its end, region by region, or until a line that may not be written
 /// or [`ZERO_BUDGET`]; then `Rip` stays at the `clzero` and the loop goes on
@@ -653,7 +703,6 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
 ///
 /// # Safety
 /// As [`emulate`].
-#[cfg(windows)]
 unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
     let mut rax = ctx.Rax;
     let mut flags = None;
@@ -688,9 +737,9 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
     true
 }
 
-/// The general register of this number in `ctx`.
-#[cfg(windows)]
-fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
+/// The general register of this number (as instructions and unwind data
+/// count them) in `ctx`.
+pub(crate) fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
     Some(match number {
         0 => &mut ctx.Rax,
         1 => &mut ctx.Rcx,
@@ -713,7 +762,6 @@ fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
 }
 
 /// What Windows says of the region that holds `at`.
-#[cfg(windows)]
 fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     QUERIES.fetch_add(1, Relaxed);
     // SAFETY: the structure is plain data, which VirtualQuery fills.
@@ -727,7 +775,6 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// be written. Writable: committed, read-write or execute-read-write (a
 /// caching modifier aside; a guard page is not). Asks Windows only when the
 /// thread remembers no such region.
-#[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
@@ -756,7 +803,6 @@ fn writable_end(at: u64) -> Option<u64> {
 
 /// Whether the page after the one holding `rip` is readable, asked once per
 /// address and thread.
-#[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
     let remembered = ANSWERS.try_with(|a| {
         let mut answers = a.get();
@@ -801,7 +847,6 @@ fn next_page_readable(rip: u64) -> bool {
 ///
 /// # Safety
 /// `len` bytes at `at` are code of the process.
-#[cfg(windows)]
 unsafe fn jump_over(at: u64, len: usize) -> bool {
     let word = at & !7;
     let shift = 8 * (at - word);
@@ -817,22 +862,16 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     }
     let jump = (0xeb | u64::from(displacement as u8) << 8) << shift;
     let mask = 0xffff << shift;
-    let mut old = 0;
-    // SAFETY: an aligned word of code, made writable while it changes and
-    // given its protection back; the store is atomic, so a thread running
-    // the code sees the old instruction or the jump.
+    // SAFETY: an aligned word of code; the store is atomic, so a thread
+    // running the code sees the old instruction or the jump.
     let replaced = unsafe {
-        let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
-        if writable {
+        Writable::new(word as usize, 8).map(|_writable| {
             let cell = AtomicU64::from_ptr(word as *mut u64);
             let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
-            VirtualProtect(word as *const _, 8, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
-        }
-        writable
+        })
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
-    replaced
+    replaced.is_ok()
 }
 
 #[cfg(test)]
@@ -854,6 +893,98 @@ mod tests {
             assert_eq!(answers.get(0x1_000), None);
             answers.put(0x1_000, !readable);
             assert_eq!(answers.get(0x1_000), Some(!readable));
+        }
+    }
+
+    fn op(bytes: &[u8]) -> Option<Op> {
+        classify(bytes, 0x1_4000_0000).op
+    }
+
+    /// clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+    const WRITE_BACK: [u8; 13] = [
+        0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+    ];
+
+    #[test]
+    fn a_write_back_loop_is_told_from_a_lone_clwb() {
+        let found = Some(Op::Clwb {
+            pass: Some(WriteBack {
+                base: 0,
+                limit: 2,
+                end: 0x1_4000_0000 + 13,
+            }),
+        });
+        assert_eq!(op(&WRITE_BACK), found);
+        // Another step, the limit and base swapped, another condition,
+        // another target, a displacement, cut short: a `clwb` and no more.
+        let alone = Some(Op::Clwb { pass: None });
+        for (at, value) in [(7, 0x20), (10, 0xc2), (11, 0x72), (12, 0xf2)] {
+            let mut other = WRITE_BACK;
+            other[at] = value;
+            assert_eq!(op(&other), alone, "byte {at}");
+        }
+        assert_eq!(
+            op(&[0x66, 0x0f, 0xae, 0x70, 0x40, 0x48, 0x83, 0xc0, 0x40]),
+            alone
+        );
+        assert_eq!(op(&WRITE_BACK[..11]), alone);
+    }
+
+    #[test]
+    fn a_write_back_loop_ends_where_its_last_pass_leaves_the_register() {
+        for (base, limit) in [
+            (0u64, 0u64),
+            (0, 63),
+            (0, 64),
+            (5, 1000),
+            (64, 0),
+            (1000, 999),
+        ] {
+            let mut expected = base;
+            loop {
+                expected += LINE;
+                if expected > limit {
+                    break;
+                }
+            }
+            assert_eq!(write_back_end(base, limit), expected, "{base} to {limit}");
+        }
+        // Past the last line of the address space it wraps.
+        assert_eq!(write_back_end(0, u64::MAX - 63), 0);
+        assert_eq!(write_back_end(0, u64::MAX), 0);
+    }
+
+    #[test]
+    fn a_zeroing_loop_leaves_memory_and_registers_as_the_processor_would() {
+        // clzero; add rax, 0x40; cmp rax, rdx; jb -12
+        let code = [
+            0x0fu8, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4,
+        ];
+        let at = crate::code::data_near(code.as_ptr() as usize, 0, 64 * 6).unwrap();
+        // SAFETY: our fresh allocation, read and written only here.
+        let lines = || unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 64 * 6) };
+        lines().fill(0xff);
+        let start = at as u64 + 64;
+        // SAFETY: plain data.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = code.as_ptr() as u64;
+        (ctx.Rax, ctx.Rdx) = (start, start + 200);
+        // SAFETY: a context whose code and memory are ours.
+        assert!(unsafe { emulate(&mut ctx) });
+        assert_eq!((ctx.Rip, ctx.Rax), (code.as_ptr() as u64 + 12, start + 256));
+        assert_eq!(ctx.EFlags & (CF | ZF), 0);
+        assert!(
+            (0..)
+                .zip(lines())
+                .all(|(i, b)| *b == if (64..320).contains(&i) { 0 } else { 0xff })
+        );
+    }
+
+    #[test]
+    fn code_of_every_processor_is_left_alone() {
+        // ud2, nop, sfence (the `clwb` opcode without memory), int3.
+        for bytes in [&[0x0f, 0x0b][..], &[0x90], &[0x0f, 0xae, 0xf8], &[0xcc]] {
+            assert_eq!(op(bytes), None);
         }
     }
 }
