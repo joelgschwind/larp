@@ -29,6 +29,12 @@ Found with the reference tests (`crates/larp-shader/tests/reference.rs`). Each c
 
 - **Loops end too early.** A translated loop is stopped after 128 rounds in a pixel program, 256 in a vertex or mesh program and 4,096 in a compute program (`count_iteration`), so that missing data cannot hang the graphics card. A genuine longer loop is cut short too. A diagnostics build with `LARP_LOOP_REPORT=1` names the programs it happens to.
 - **How a stopped loop leaves.** It leaves by a `ret` from the middle of the program. DXIL does not promise that the other lanes then still meet behind a branch around the loop; if a driver does not let them, operations across lanes see a part of the wave. No driver is known to do so. Leaving to the code behind the loop would not depend on it.
+- **Console waves of 64 on cards with waves of 32 (NVIDIA).** Such a wave runs as two halves. Three shortcuts are right for what compilers usually write, and wrong for other programs:
+  - Where only some lanes run, or where nothing else in the program needs the halves to exchange, `v_readfirstlane_b32` takes each half's own first lane.
+  - A value that could not be translated where it was made counts as zero in the lanes that keep it when a later instruction overwrites it in the others (`kept`). The program is accepted although those lanes may still read it.
+  - When no exact form is found, each half works on its own (`with_local_waves`).
+
+  First count the programs of the title that each one touches.
 - **Instructions refused:** `s_ff0_i32_b32`, and the overflow that `s_add_i32` and `s_sub_i32` leave in SCC. Only worth adding if a program of the title uses them.
 
 ## Thread-local data of the title (`larp-loader`, `tls.rs`)
@@ -52,3 +58,4 @@ The *Windows Build & Tests* job (`.github/workflows/ci.yml`) builds the program 
 
 - [ ] Start, load a save, travel through a new area (textures), listen for audio faults, open the menus (button icons)
 - [ ] With the overhaul of `larp-loader`: mouse camera and map, and the picture over a longer drive (hooks in the title's rendering threads)
+- [ ] With the change to loops in shaders of 64 lanes (`fix/shader-loop-exchange`), on an NVIDIA card: lighting, reflections and ray tracing as before, no lost device
