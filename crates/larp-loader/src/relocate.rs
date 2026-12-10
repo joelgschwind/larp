@@ -75,12 +75,29 @@ pub enum MoveError {
 /// What the image's headers say that the search needs. The tables are the
 /// image's own, where they are mapped: the title's have hundreds of
 /// thousands of entries.
-struct Layout<'a> {
+pub(crate) struct Layout<'a> {
     /// Executable sections, as offsets in the image.
-    code: Vec<Range<u32>>,
+    pub(crate) code: Vec<Range<u32>>,
     functions: Functions<'a>,
     /// The base relocation table, which names the absolute pointers.
     relocations: &'a [u8],
+}
+
+impl Layout<'_> {
+    /// The function that holds `at`, or the code between two functions of
+    /// the table around it (leaf functions have no entry). `None` outside
+    /// the executable sections.
+    pub(crate) fn around(&self, at: u32) -> Option<Range<u32>> {
+        let section = self.code.iter().find(|s| s.contains(&at))?;
+        let i = self.functions.up_to(at);
+        Some(match i.checked_sub(1).and_then(|i| self.functions.get(i)) {
+            Some((begin, end)) if at < end => begin..end,
+            before => {
+                let begin = before.map_or(section.start, |(_, end)| end.max(section.start));
+                begin..self.functions.get(i).map_or(section.end, |(begin, _)| begin.min(section.end))
+            }
+        })
+    }
 }
 
 /// A `RUNTIME_FUNCTION`: begin, end and unwind data.
@@ -105,7 +122,7 @@ impl Functions<'_> {
 /// # Safety
 /// `base` is a mapped PE32+ image that stays mapped for `'a`, with nothing
 /// written to its function and relocation tables.
-unsafe fn layout<'a>(base: usize) -> Option<Layout<'a>> {
+pub(crate) unsafe fn layout<'a>(base: usize) -> Option<Layout<'a>> {
     // SAFETY: the headers of a mapped image, each read inside its first
     // page or where the headers say a directory lies.
     unsafe {
@@ -201,7 +218,7 @@ pub struct Site {
 ///
 /// # Safety
 /// The range is mapped code of the image at `base`.
-unsafe fn decode(base: usize, begin: u32, end: u32, mut each: impl FnMut(&Instruction, &Decoder<'_>)) {
+pub(crate) unsafe fn decode(base: usize, begin: u32, end: u32, mut each: impl FnMut(&Instruction, &Decoder<'_>)) {
     // SAFETY: by contract.
     let bytes = unsafe { std::slice::from_raw_parts((base + begin as usize) as *const u8, (end - begin) as usize) };
     let mut at = 0;
@@ -277,17 +294,9 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
             c += 1;
             continue;
         }
-        let Some(section) = layout.code.iter().find(|s| s.contains(&at)) else {
+        let Some(Range { start: begin, end }) = layout.around(at) else {
             c += 1;
             continue;
-        };
-        let i = layout.functions.up_to(at);
-        let (begin, end) = match i.checked_sub(1).and_then(|i| layout.functions.get(i)) {
-            Some((begin, end)) if at < end => (begin, end),
-            before => (
-                before.map_or(section.start, |(_, end)| end.max(section.start)),
-                layout.functions.get(i).map_or(section.end, |(begin, _)| begin.min(section.end)),
-            ),
         };
         let mut image_relative = None;
         // SAFETY: code of the mapped image.

@@ -90,6 +90,18 @@ pub fn load(prepared: PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    if !crate::zeroing::host_has_clzero() {
+        // SAFETY: as above.
+        let done = unsafe { crate::zeroing::replace_loops(loaded.base()) }?;
+        if done != Default::default() {
+            tracing::info!(
+                replaced = done.loops,
+                left = done.left,
+                path = %loaded.path.display(),
+                "console zeroing loops"
+            );
+        }
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -574,6 +586,8 @@ mod tests {
     #[test]
     fn a_copy_is_written_once_and_again_when_it_differs() {
         let dir = std::env::temp_dir().join(format!("larp-loader-copy-{}", std::process::id()));
+        // Left by a run that was ended in the middle.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("larp-image-0.dll");
         // Longer than a piece, so the last byte is in the second one.
