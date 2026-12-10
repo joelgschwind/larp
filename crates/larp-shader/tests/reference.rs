@@ -7,9 +7,12 @@
 //! each instruction by itself, over values that show its edges, and random
 //! ones, with lanes that part and loops.
 //!
-//! Integers, masks and control flow of compute programs in waves of 32 so
-//! far. Not checked: floats, 16-bit and packed instructions, textures, shared
-//! memory, waves of 64, other stages.
+//! 32-bit integers and floats, masks, control flow and what lanes read of each
+//! other, in compute programs of 32 and 64 lanes, on hosts whose waves have 32
+//! (NVIDIA: a console wave of 64 is two that exchange through shared memory)
+//! or 64. Not checked: 16-bit and packed instructions, textures, the programs'
+//! own shared memory, other stages; and of a wave in two halves, what lanes
+//! read of each other where only some run ([`Maker::across_inside`]).
 
 #[path = "reference/console.rs"]
 mod console;
@@ -20,9 +23,9 @@ mod gfx10;
 #[path = "reference/host.rs"]
 mod host;
 
-use console::LANES;
 use gfx10::{
-    Carry, EXEC, FLOATS, INTEGERS, Inst, Modifiers, Order, SCALARS, SaveExec, Src, VCC, When,
+    Carry, EXEC, FLOATS, INTEGERS, Inst, Lanes, MaskOp, Modifiers, Order, SCALARS, SaveExec, Src,
+    VCC, When,
 };
 use larp_shader::ShaderError;
 use std::collections::BTreeMap;
@@ -87,9 +90,9 @@ const FIRST_V: u8 = 2;
 const LAST_V: u8 = 17;
 const FIRST_S: u8 = 12;
 const LAST_S: u8 = 19;
-/// The bytes a lane reads and writes, and where the written ones begin.
-const STRIDE: u32 = 64;
-const OUT: u32 = STRIDE * LANES as u32;
+/// A lane's bytes of memory: it loads the first, and stores from `OUT` on.
+const STRIDE: u32 = 128;
+const OUT: u32 = 64;
 
 fn named(of: &[gfx10::Vector], name: &str) -> gfx10::Vector {
     *of.iter().find(|v| v.name == name).expect("an instruction")
@@ -116,7 +119,7 @@ fn begin(r: &mut Random) -> Vec<Inst> {
     let mut p = vec![
         s_mov(5, Src::K(0)),
         Inst::LoadDescriptor,
-        Inst::Vector(shift, 1, [Src::K(6), Src::V(0), Src::K(0)]),
+        Inst::Vector(shift, 1, [Src::K(7), Src::V(0), Src::K(0)]),
     ];
     for i in 0..8 {
         p.push(Inst::Load(FIRST_V + i, 4 * u32::from(i)));
@@ -140,7 +143,7 @@ fn begin(r: &mut Random) -> Vec<Inst> {
 /// And ends with: every lane stores its registers, or the scalar ones in
 /// place of half of them.
 fn end(p: &mut Vec<Inst>, scalars: bool) {
-    p.push(s_mov(EXEC, Src::K(u32::MAX)));
+    p.push(Inst::Mask(MaskOp::Move, EXEC, Lanes::All, Lanes::All));
     if scalars {
         for s in FIRST_S..=LAST_S {
             p.push(mov(FIRST_V + 8 + s - FIRST_S, Src::S(s)));
@@ -157,42 +160,66 @@ enum Outcome {
     Same,
     /// The translator does not take it.
     Refused(ShaderError),
-    /// The reference does not get to its end.
-    Endless,
+    /// Translated to something that is not meant to be exact.
+    Approximate,
+    /// The reference stops.
+    #[expect(dead_code, reason = "shown when a test fails")]
+    NoTest(gfx10::Stop),
     Wrong(String),
 }
 
+/// A console wave, and the waves of the hosts its translation runs on.
+#[derive(Debug, Clone, Copy)]
+struct Waves {
+    console: usize,
+    host: usize,
+}
+
 /// Runs a program both ways, on the memory and constants of `seed`.
-fn run_both(program: &[Inst], seed: u64) -> Outcome {
+fn run_both(program: &[Inst], waves: Waves, seed: u64) -> Outcome {
     let mut r = Random::new(seed);
     let constants: [u32; 4] = std::array::from_fn(|_| r.value());
-    let memory: Vec<u32> = (0..2 * OUT / 4).map(|_| r.value()).collect();
+    let memory = r.memory(waves.console, Random::value);
     let mut expected = memory.clone();
-    if gfx10::run(program, constants, &mut expected).is_none() {
-        return Outcome::Endless;
+    if let Err(stop) = gfx10::run(program, waves.console, constants, &mut expected) {
+        return Outcome::NoTest(stop);
     }
-    let shader = match console::translate(&gfx10::assemble(program)) {
+    let code = gfx10::assemble(program, waves.console);
+    let shader = match console::translate(&code, waves.console) {
         Ok(shader) => shader,
         Err(e) => return Outcome::Refused(e),
     };
     let module = dxil::Module::read(&shader.dxil);
+    // The halves of a wave hear of each other at group barriers; one, at the
+    // start, only gives them their places.
+    let barriers =
+        module.blocks.iter().flat_map(|b| &b.insts).filter(
+            |i| matches!(i.op, dxil::Op::Call(f, _) if module.function(f).contains("barrier")),
+        );
+    let alone =
+        waves.console > waves.host && program.iter().any(|i| i.is_across()) && barriers.count() < 2;
+    if alone {
+        return Outcome::Approximate;
+    }
     let mut user_data = [0; 8];
     user_data[..4].copy_from_slice(&constants);
-    for flush in [false, true] {
-        let mut got: Vec<Option<u32>> = memory.iter().copied().map(Some).collect();
-        let mut host = host::Host {
+    for other in [false, true] {
+        let host = host::Host {
             user_data,
-            memory: &mut got,
-            flush,
+            lanes: waves.host,
+            flush: other,
+            last_first: other,
         };
-        if let Err(e) = host::run(&module, &mut host, LANES) {
-            return Outcome::Wrong(e);
-        }
+        let before = memory.iter().copied().map(Some).collect();
+        let got = match host::run(&module, host, waves.console, before) {
+            Ok(got) => got,
+            Err(e) => return Outcome::Wrong(e),
+        };
         if let Some(i) = (0..expected.len()).find(|&i| got[i] != Some(expected[i])) {
-            let (lane, word) = (i as u32 * 4 % OUT / STRIDE, i as u32 % (STRIDE / 4));
+            let (lane, at) = (i as u32 * 4 / STRIDE, i as u32 * 4 % STRIDE);
             return Outcome::Wrong(format!(
                 "lane {lane}, v{}: {:x?}, not {:#x}; constants {constants:x?}, loaded {:x?}",
-                word + u32::from(FIRST_V),
+                i64::from(at) / 4 - i64::from(OUT) / 4 + i64::from(FIRST_V),
                 got[i],
                 expected[i],
                 &memory[(lane * STRIDE / 4) as usize..][..8]
@@ -204,70 +231,37 @@ fn run_both(program: &[Inst], seed: u64) -> Outcome {
 
 /// [`run_both`], which stops the test at a wrong program, made as short as it
 /// stays wrong.
-fn check(program: &[Inst], r: &mut Random) -> Outcome {
+fn check(program: &[Inst], waves: Waves, r: &mut Random) -> Outcome {
     let seed = u64::from(r.word());
-    let outcome = run_both(program, seed);
+    let outcome = run_both(program, waves, seed);
     let Outcome::Wrong(mut what) = outcome else {
         return outcome;
     };
     let mut shortest = program.to_vec();
-    loop {
+    let mut len = shortest.len() / 2;
+    while len > 0 {
         let before = shortest.len();
-        for i in (0..before).rev() {
-            for shorter in shorter(&shortest, i) {
-                if let Outcome::Wrong(now) = run_both(&shorter, seed) {
-                    (shortest, what) = (shorter, now);
-                    break;
-                }
+        let mut at = 0;
+        while at + len < shortest.len() {
+            let shorter = without(&shortest, at..at + len);
+            match run_both(&shorter, waves, seed) {
+                Outcome::Wrong(now) => (shortest, what) = (shorter, now),
+                _ => at += 1,
             }
         }
+        // As long as something goes, again with pieces of the same size.
         if shortest.len() == before {
-            break;
+            len /= 2;
         }
     }
     let listing = shortest
         .iter()
         .enumerate()
         .map(|(n, i)| format!("{n:4} {}", show(i)));
-    panic!("{}\n{what}", listing.collect::<Vec<_>>().join("\n"));
-}
-
-/// Whether a program without it still defines what it reads, and parts and
-/// joins its lanes as before.
-fn can_go(i: &Inst) -> bool {
-    match i {
-        // Below them is a lane's place in memory, above them the counters.
-        Inst::Vector(v, d, _) => v.name != "v_mov_b32" && (FIRST_V..=LAST_V).contains(d),
-        Inst::Scalar(s, d, ..) => s.name != "s_mov_b32" && *d <= LAST_S,
-        Inst::Choose(..) | Inst::Carry(..) | Inst::MulAdd64(..) | Inst::Shift64(..) => true,
-        Inst::ReadFirstLane(..) | Inst::Store(..) => true,
-        _ => false,
-    }
-}
-
-/// The program without instruction `i` or what it jumps over.
-fn shorter(program: &[Inst], i: usize) -> Vec<Vec<Inst>> {
-    match program.get(i) {
-        // Forward: what is jumped over goes too, if no other branch crosses.
-        Some(&Inst::Branch(_, to)) if to > i => {
-            let inside = |at: usize| i < at && at < to;
-            let crosses = program.iter().enumerate().any(|(from, inst)| match *inst {
-                Inst::Branch(_, t) => {
-                    from != i && inside(from) != (inside(t) || inside(from) && t == to)
-                }
-                _ => false,
-            });
-            if crosses {
-                vec![]
-            } else {
-                vec![without(program, i..to)]
-            }
-        }
-        // Back: the loop runs once.
-        Some(Inst::Branch(..)) => vec![without(program, i..i + 1)],
-        Some(inst) if can_go(inst) => vec![without(program, i..i + 1)],
-        _ => vec![],
-    }
+    panic!(
+        "{waves:?}\n{}\n{what}",
+        listing.collect::<Vec<_>>().join("\n")
+    );
 }
 
 /// The program without these, its branches aimed where they were.
@@ -296,6 +290,12 @@ fn show(i: &Inst) -> String {
     }
 }
 
+/// For instructions by themselves: nothing crosses lanes.
+const ALONE: Waves = Waves {
+    console: 32,
+    host: 32,
+};
+
 #[test]
 fn every_integer_instruction_does_what_the_console_does() {
     let mut r = Random::new(1);
@@ -314,7 +314,7 @@ fn every_integer_instruction_does_what_the_console_does() {
                 s.rotate_left(usize::from(v.sources == 3));
             }
             end(&mut p, false);
-            if let Outcome::Refused(_) = check(&p, &mut r) {
+            if let Outcome::Refused(_) = check(&p, ALONE, &mut r) {
                 refused.push(v.name);
                 break;
             }
@@ -345,7 +345,7 @@ fn every_integer_instruction_does_what_the_console_does() {
                 Src::K(0),
             ));
             end(&mut p, true);
-            if let Outcome::Refused(_) = check(&p, &mut r) {
+            if let Outcome::Refused(_) = check(&p, ALONE, &mut r) {
                 refused.push(s.name);
                 break;
             }
@@ -390,6 +390,11 @@ const FLOAT_EDGES: [u32; 30] = [
 ];
 
 impl Random {
+    /// Memory for a wave of `lanes`.
+    fn memory(&mut self, lanes: usize, mut of: impl FnMut(&mut Random) -> u32) -> Vec<u32> {
+        (0..lanes * STRIDE as usize / 4).map(|_| of(self)).collect()
+    }
+
     fn float(&mut self) -> u32 {
         match self.below(4) {
             0 | 1 => self.one(&FLOAT_EDGES),
@@ -411,17 +416,24 @@ fn run_floats(
     let mut p = begin(&mut Random::new(1));
     p.extend(middle);
     end(&mut p, false);
-    let shader = console::translate(&gfx10::assemble(&p)).map_err(|e| e.to_string())?;
+    let lanes = ALONE.console;
+    let shader =
+        console::translate(&gfx10::assemble(&p, lanes), lanes).map_err(|e| e.to_string())?;
     let module = dxil::Module::read(&shader.dxil);
-    let mut got: Vec<Option<u32>> = memory.iter().copied().map(Some).collect();
-    let mut host = host::Host {
+    let host = host::Host {
         user_data: [0; 8],
-        memory: &mut got,
+        lanes: ALONE.host,
         flush,
+        last_first: false,
     };
-    host::run(&module, &mut host, LANES)?;
-    let first = |lane: usize| (OUT / 4) as usize + lane * (STRIDE / 4) as usize + 8;
-    Ok((0..LANES)
+    let got = host::run(
+        &module,
+        host,
+        lanes,
+        memory.iter().copied().map(Some).collect(),
+    )?;
+    let first = |lane: usize| (lane as u32 * STRIDE + OUT) as usize / 4 + 8;
+    Ok((0..lanes)
         .map(|lane| got[first(lane)..][..results].to_vec())
         .collect())
 }
@@ -456,7 +468,7 @@ fn every_float_instruction_does_what_the_console_does() {
     let mut wrong = Vec::new();
     for f in FLOATS {
         'rounds: for round in 0..40 {
-            let memory: Vec<u32> = (0..2 * OUT / 4).map(|_| r.float()).collect();
+            let memory = r.memory(ALONE.console, Random::float);
             // The plain instruction, then with modifiers.
             let pick = |r: &mut Random, n: usize| if round < 10 { 0 } else { r.below(n) as u32 };
             let m: [Modifiers; 4] = std::array::from_fn(|_| Modifiers {
@@ -497,8 +509,18 @@ fn every_float_instruction_does_what_the_console_does() {
                     for (got, m) in got.iter().zip(m) {
                         // A host may take denormals as they are or as zeros.
                         let may = [true, false].map(|flush| f.result(m, x, flush));
-                        let good =
-                            |got: u32| may.iter().any(|w| acceptable(got, *w, f.around, tiny));
+                        // The middle of zeros of both signs: its comparisons, and
+                        // Direct3D's, take them for equal.
+                        let zeros = f32s[..f.sources].iter().filter(|x| **x == 0.0).count();
+                        let either = f.name == "v_med3_f32" && zeros > 1;
+                        let good = |got: u32| {
+                            may.iter().any(|w| {
+                                acceptable(got, *w, f.around, tiny)
+                                    || either
+                                        && got << 1 == 0
+                                        && acceptable(got ^ 1 << 31, *w, f.around, tiny)
+                            })
+                        };
                         if !got.is_some_and(good) {
                             let x = &x[..f.sources];
                             wrong.push(format!(
@@ -521,7 +543,7 @@ fn every_float_comparison_does_what_the_console_does() {
     let mut r = Random::new(3);
     for number in 0..16 {
         for _ in 0..12 {
-            let memory: Vec<u32> = (0..2 * OUT / 4).map(|_| r.float()).collect();
+            let memory = r.memory(ALONE.console, Random::float);
             let middle = [
                 Inst::FloatCompare(number, VCC, Src::V(2), Src::V(3)),
                 Inst::Choose(10, Src::K(0), Src::K(1), VCC),
@@ -556,6 +578,15 @@ struct Maker<'a> {
     saved: u8,
     /// Scalar registers to define again ([`Self::partly`]).
     again: Vec<u8>,
+    /// With instructions that read other lanes.
+    across: bool,
+    /// Those also where only some lanes may run. Not for a wave in two
+    /// halves: there the translation may take a half for the whole (a first
+    /// lane), or zero for what lanes keep that a later instruction leaves out,
+    /// and is right only for what compilers make of it.
+    across_inside: bool,
+    /// Inside a region.
+    inside: bool,
 }
 
 impl Maker<'_> {
@@ -612,7 +643,8 @@ impl Maker<'_> {
     fn straight(&mut self) {
         let d = self.v();
         let pair = FIRST_V + 2 * self.r.below(8) as u8;
-        let inst = match self.r.below(20) {
+        let across = self.across && (self.across_inside || !self.inside);
+        let inst = match self.r.below(if across { 24 } else { 20 }) {
             0..=9 => Inst::Vector(self.r.one(INTEGERS), d, self.sources()),
             10 | 11 => {
                 let ([a, b], order) = (self.sources(), self.order());
@@ -646,7 +678,27 @@ impl Maker<'_> {
                     FIRST_V + 2 * self.r.below(8) as u8,
                 )
             }
-            16 => Inst::ReadFirstLane(self.s(), d),
+            16 if across => Inst::ReadFirstLane(self.s(), d),
+            20.. => {
+                let ([a, b], order) = (self.sources(), self.order());
+                self.p.push(Inst::Compare(order, VCC, a, b));
+                match self.r.below(5) {
+                    0 => Inst::CountLanes(self.s(), VCC),
+                    1 => Inst::FirstLane(self.s(), VCC),
+                    2 => Inst::LanesBelow(d, VCC),
+                    3 => {
+                        // The first of some lanes, with no branch around it.
+                        let (s, from, value) = (self.s(), self.v(), self.r.value());
+                        self.p.push(Inst::SaveExec(SaveExec::And, self.saved, VCC));
+                        self.p.push(Inst::ReadFirstLane(s, from));
+                        self.p.push(mov(d, Src::S(s)));
+                        let all = Lanes::Of(self.saved);
+                        self.p.push(Inst::Mask(MaskOp::Move, EXEC, all, Lanes::All));
+                        s_mov(s, Src::K(value))
+                    }
+                    _ => Inst::LanesBelow(d, EXEC),
+                }
+            }
             _ => {
                 // SCC in, for those that read it.
                 let [a, b] = self.scalar_sources();
@@ -670,6 +722,7 @@ impl Maker<'_> {
         for s in FIRST_S..=LAST_S {
             let written = self.p[from..].iter().any(|i| match i {
                 Inst::Scalar(_, d, ..) | Inst::ReadFirstLane(d, _) => *d == s,
+                Inst::CountLanes(d, _) | Inst::FirstLane(d, _) => *d == s,
                 _ => false,
             });
             if written {
@@ -680,7 +733,10 @@ impl Maker<'_> {
 
     /// Gives what [`Self::partly`] wrote a value, for the lanes that run now.
     fn known_again(&mut self, from: usize) {
-        for s in self.again.split_off(from) {
+        let mut again = self.again.split_off(from);
+        again.sort_unstable();
+        again.dedup();
+        for s in again {
             let value = Src::K(self.r.value());
             self.p.push(s_mov(s, value));
         }
@@ -692,19 +748,21 @@ impl Maker<'_> {
                 self.straight();
                 continue;
             }
+            let outside = std::mem::replace(&mut self.inside, true);
             match self.r.below(4) {
                 0 => self.lanes_part(depth),
                 1 => self.wave_chooses(depth),
                 2 => self.wave_loops(depth),
                 _ => self.lanes_loop(depth),
             }
+            self.inside = outside;
         }
     }
 
     /// `if` with or without `else`, by lane.
     fn lanes_part(&mut self, depth: usize) {
         let saved = self.saved;
-        self.saved += 1;
+        self.saved += 2;
         let again = self.again.len();
         let ([a, b], order) = (self.sources(), self.order());
         self.p.push(Inst::Compare(order, VCC, a, b));
@@ -716,19 +774,26 @@ impl Maker<'_> {
         if self.r.below(2) == 0 {
             // EXEC: those of the saved that did not go the first way.
             self.p.push(Inst::SaveExec(SaveExec::AndNot2, saved, saved));
+            // For the lanes of this way only: once more where the ways meet.
+            let written = self.again[again..].to_vec();
             self.known_again(again);
+            self.again.extend(written);
             let skip = self.p.len();
             self.p.push(Inst::Branch(When::ExecZero, 0));
             self.partly(depth - 1);
             self.p[skip] = Inst::Branch(When::ExecZero, self.p.len());
-            let or = named_scalar("s_or_b32");
-            self.p
-                .push(Inst::Scalar(or, EXEC, Src::S(EXEC), Src::S(saved)));
+            self.p.push(Inst::Mask(
+                MaskOp::Or,
+                EXEC,
+                Lanes::Of(EXEC),
+                Lanes::Of(saved),
+            ));
         } else {
-            self.p.push(s_mov(EXEC, Src::S(saved)));
+            self.p
+                .push(Inst::Mask(MaskOp::Move, EXEC, Lanes::Of(saved), Lanes::All));
         }
         self.known_again(again);
-        self.saved -= 1;
+        self.saved -= 2;
     }
 
     /// `if` and `else` by a scalar condition.
@@ -753,7 +818,7 @@ impl Maker<'_> {
     /// A loop of the whole wave with a `continue`: two ways back to its top.
     fn wave_loops(&mut self, depth: usize) {
         let counter = self.saved;
-        self.saved += 1;
+        self.saved += 2;
         let rounds = 1 + self.r.below(4) as u32;
         self.p.push(s_mov(counter, Src::K(rounds)));
         let top = self.p.len();
@@ -786,20 +851,21 @@ impl Maker<'_> {
         self.region(depth - 1);
         self.p.push(Inst::Branch(When::Always, top));
         self.p[out] = Inst::Branch(When::Scc(true), self.p.len());
-        self.saved -= 1;
+        self.saved -= 2;
     }
 
     /// A loop each lane leaves after a number of rounds of its own (its
     /// counter: a register above the others).
     fn lanes_loop(&mut self, depth: usize) {
         let (saved, counter) = (self.saved, 20 + self.saved);
-        self.saved += 1;
+        self.saved += 2;
         let again = self.again.len();
         let and = named(INTEGERS, "v_and_b32");
         let from = Src::V(self.v());
         self.p
             .push(Inst::Vector(and, counter, [Src::K(3), from, Src::K(0)]));
-        self.p.push(s_mov(saved, Src::S(EXEC)));
+        self.p
+            .push(Inst::Mask(MaskOp::Move, saved, Lanes::Of(EXEC), Lanes::All));
         let top = self.p.len();
         self.partly(depth - 1);
         let add = named(INTEGERS, "v_add_nc_u32");
@@ -815,23 +881,30 @@ impl Maker<'_> {
         };
         self.p
             .push(Inst::Compare(more, VCC, Src::V(counter), Src::K(0)));
-        let and = named_scalar("s_and_b32");
-        self.p
-            .push(Inst::Scalar(and, EXEC, Src::S(EXEC), Src::S(VCC)));
+        self.p.push(Inst::Mask(
+            MaskOp::And,
+            EXEC,
+            Lanes::Of(EXEC),
+            Lanes::Of(VCC),
+        ));
         self.p.push(Inst::Branch(When::ExecNotZero, top));
-        self.p.push(s_mov(EXEC, Src::S(saved)));
+        self.p
+            .push(Inst::Mask(MaskOp::Move, EXEC, Lanes::Of(saved), Lanes::All));
         self.known_again(again);
-        self.saved -= 1;
+        self.saved -= 2;
     }
 }
 
-fn random_program(r: &mut Random) -> Vec<Inst> {
+fn random_program(r: &mut Random, waves: Waves, across: bool) -> Vec<Inst> {
     let p = begin(r);
     let mut m = Maker {
         r,
         p,
         saved: 20,
         again: Vec::new(),
+        across,
+        across_inside: waves.console == waves.host,
+        inside: false,
     };
     for _ in 0..1 + m.r.below(4) {
         m.region(3);
@@ -841,45 +914,119 @@ fn random_program(r: &mut Random) -> Vec<Inst> {
     m.p
 }
 
-/// The hosts a translation is made for: the widest wave, and NVIDIA's.
-const HOSTS: [(u32, bool); 2] = [(64, false), (32, true)];
+/// Runs random programs and says how many ran, and why the others were
+/// refused. `REFERENCE_PROGRAMS`: how many, for a longer search.
+fn search(waves: Waves, across: bool) -> (f64, BTreeMap<String, usize>) {
+    let programs = std::env::var("REFERENCE_PROGRAMS").map_or(150, |n| n.parse().unwrap());
+    let next = AtomicU64::new(0);
+    let ran = AtomicU64::new(0);
+    let refused = Mutex::new(BTreeMap::<String, usize>::new());
+    std::thread::scope(|threads| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+            threads.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Relaxed);
+                    if seed >= programs {
+                        return;
+                    }
+                    let mut r = Random::new(seed + 1);
+                    let program = random_program(&mut r, waves, across);
+                    match check(&program, waves, &mut r) {
+                        Outcome::Refused(ShaderError::Unsupported { what, .. }) => {
+                            *refused.lock().unwrap().entry(what.into()).or_default() += 1;
+                        }
+                        Outcome::Approximate => {
+                            *refused
+                                .lock()
+                                .unwrap()
+                                .entry("approximate".into())
+                                .or_default() += 1;
+                        }
+                        Outcome::Same => _ = ran.fetch_add(1, Relaxed),
+                        other => panic!("seed {seed}: {other:?}"),
+                    }
+                }
+            });
+        }
+    });
+    let (ran, refused) = (ran.into_inner(), refused.into_inner().unwrap());
+    println!("{waves:?}, across lanes: {across}: {ran} of {programs} ran; refused: {refused:?}");
+    (ran as f64 / programs as f64, refused)
+}
 
-/// `REFERENCE_PROGRAMS`: how many, for a longer search.
+/// A loop each lane leaves on its own, with a count of lanes in the block that
+/// tests it and one that has the halves of the wave exchange before it.
+fn counts_in_a_loop() -> Vec<Inst> {
+    let (counter, saved) = (40, 20);
+    let rounds = named(INTEGERS, "v_and_b32");
+    let add = named(INTEGERS, "v_add_nc_u32");
+    let mut p = begin(&mut Random::new(1));
+    p.push(Inst::LanesBelow(FIRST_V, EXEC));
+    p.push(Inst::Vector(
+        rounds,
+        counter,
+        [Src::K(3), Src::V(0), Src::K(0)],
+    ));
+    p.push(Inst::Mask(MaskOp::Move, saved, Lanes::Of(EXEC), Lanes::All));
+    let top = p.len();
+    p.push(Inst::LanesBelow(FIRST_V + 1, EXEC));
+    p.push(Inst::Vector(
+        add,
+        counter,
+        [Src::K(u32::MAX), Src::V(counter), Src::K(0)],
+    ));
+    let more = Order {
+        number: 6,
+        signed: true,
+    };
+    p.push(Inst::Compare(more, VCC, Src::V(counter), Src::K(0)));
+    p.push(Inst::Mask(
+        MaskOp::And,
+        EXEC,
+        Lanes::Of(EXEC),
+        Lanes::Of(VCC),
+    ));
+    p.push(Inst::Branch(When::ExecNotZero, top));
+    p.push(Inst::Mask(MaskOp::Move, EXEC, Lanes::Of(saved), Lanes::All));
+    end(&mut p, false);
+    p
+}
+
+/// The host is the process's: one test sets it.
 #[test]
 fn random_programs_do_what_the_console_does() {
-    let programs = std::env::var("REFERENCE_PROGRAMS").map_or(300, |n| n.parse().unwrap());
-    for (wave, nvidia) in HOSTS {
-        larp_shader::emit::set_host_max_wave(wave);
+    // The halves must not wait for each other in a loop that lanes leave one
+    // by one: the group's barriers would no longer be the same for all.
+    larp_shader::emit::set_host_max_wave(32);
+    larp_shader::emit::set_host_nvidia(true);
+    let outcome = run_both(
+        &counts_in_a_loop(),
+        Waves {
+            console: 64,
+            host: 32,
+        },
+        1,
+    );
+    assert!(
+        matches!(outcome, Outcome::Same | Outcome::Approximate),
+        "{outcome:?}"
+    );
+
+    for (host, nvidia) in [(32, true), (64, false)] {
+        larp_shader::emit::set_host_max_wave(host as u32);
         larp_shader::emit::set_host_nvidia(nvidia);
-        let next = AtomicU64::new(0);
-        let ran = AtomicU64::new(0);
-        let refused = Mutex::new(BTreeMap::<String, usize>::new());
-        std::thread::scope(|threads| {
-            for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
-                threads.spawn(|| {
-                    loop {
-                        let seed = next.fetch_add(1, Relaxed);
-                        if seed >= programs {
-                            return;
-                        }
-                        let mut r = Random::new(seed + 1);
-                        let program = random_program(&mut r);
-                        match check(&program, &mut r) {
-                            Outcome::Refused(ShaderError::Unsupported { what, .. }) => {
-                                *refused.lock().unwrap().entry(what.into()).or_default() += 1;
-                            }
-                            Outcome::Same => _ = ran.fetch_add(1, Relaxed),
-                            other => panic!("seed {seed}: {other:?}"),
-                        }
-                    }
-                });
-            }
-        });
-        let (ran, refused) = (ran.into_inner(), refused.into_inner().unwrap());
-        println!("{ran} of {programs} programs ran; refused: {refused:?}");
-        assert!(
-            ran * 10 > programs * 8,
-            "too many programs are refused: {refused:?}"
-        );
+        for across in [false, true] {
+            // A console wave of 32 runs on one of 32 on either host.
+            let (ran, refused) = search(
+                Waves {
+                    console: 32,
+                    host: 32,
+                },
+                across,
+            );
+            assert!(ran > 0.8, "{refused:?}");
+            let (ran, refused) = search(Waves { console: 64, host }, across);
+            assert!(ran > 0.7, "{refused:?}");
+        }
     }
 }

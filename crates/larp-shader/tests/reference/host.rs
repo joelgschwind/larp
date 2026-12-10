@@ -1,5 +1,10 @@
 //! Runs a translated compute program as a host GPU may.
 //!
+//! The waves of a thread group run one after the other from barrier to barrier,
+//! first to last or last to first: nothing orders them in between, so a program
+//! must give the same either way. Lane `l` of wave `w` is thread `w * lanes + l`,
+//! which every host does and D3D does not promise.
+//!
 //! One wave runs in step. Where its lanes part they run one way after the
 //! other, and go on together where the ways meet again (the branch's
 //! immediate postdominator), as a GPU does.
@@ -14,6 +19,9 @@
 //! undefined (a shift by the width or more, a division by zero, `undef`) is [`None`], and so is whatever is made of it: a program that
 //! stores one relies on what no driver owes it.
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Condvar, Mutex, MutexGuard};
+
 use crate::dxil::{Constant, End, Inst, Module, Op, Type};
 
 /// A value's parts (a struct has up to five), each `None` if undefined.
@@ -26,15 +34,84 @@ fn one(bits: Option<u64>) -> Value {
     v
 }
 
-/// What the program is bound to.
-pub struct Host<'a> {
+/// What the program is bound to, and the choices D3D leaves a host.
+#[derive(Clone, Copy)]
+pub struct Host {
     /// The user-data buffer (`b0`), its first dwords.
     pub user_data: [u32; 8],
-    /// The raw buffer every view names.
-    pub memory: &'a mut [Option<u32>],
-    /// Whether f32 arithmetic takes and gives denormals as zeros. D3D lets a
-    /// driver do either.
+    /// The lanes of a wave.
+    pub lanes: usize,
+    /// Whether f32 arithmetic takes and gives denormals as zeros.
     pub flush: bool,
+    /// Whether the last wave runs first.
+    pub last_first: bool,
+}
+
+/// What the waves share.
+struct Group {
+    /// The raw buffer every view names.
+    memory: Vec<Option<u32>>,
+    /// The thread group's variables.
+    globals: Vec<Vec<Option<u32>>>,
+    /// The wave that runs, by its place in the order.
+    turn: usize,
+    state: Vec<State>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum State {
+    Runs,
+    AtBarrier,
+    Done,
+}
+
+struct Shared {
+    group: Mutex<Group>,
+    turns: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Group> {
+        self.group.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for the wave's turn.
+    fn wait(&self, wave: usize) {
+        let mut group = self.lock();
+        while group.turn != wave {
+            group = self.turns.wait(group).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The wave stops here: the next one's turn. An error if it waits for
+    /// waves that are done.
+    fn stop(&self, wave: usize, at: State) -> Result<(), String> {
+        let mut group = self.lock();
+        group.state[wave] = at;
+        if !group.state.contains(&State::Runs) {
+            let stuck =
+                group.state.contains(&State::Done) && group.state.contains(&State::AtBarrier);
+            for state in group.state.iter_mut().filter(|s| **s == State::AtBarrier) {
+                *state = State::Runs;
+            }
+            if stuck {
+                group.turn = group
+                    .state
+                    .iter()
+                    .position(|s| *s == State::Runs)
+                    .unwrap_or(0);
+                self.turns.notify_all();
+                return Err("a barrier not every wave comes to".into());
+            }
+        }
+        group.turn = group
+            .state
+            .iter()
+            .position(|s| *s == State::Runs)
+            .unwrap_or(0);
+        self.turns.notify_all();
+        Ok(())
+    }
 }
 
 /// The heap slot the view table names.
@@ -48,38 +125,104 @@ enum Handle {
     View,
 }
 
-struct Run<'a, 'b> {
+struct Run<'a> {
     m: &'a Module,
-    host: &'a mut Host<'b>,
+    host: Host,
+    shared: &'a Shared,
+    /// The wave's place in the order they run in, and its first thread.
+    wave: usize,
+    first: usize,
     lanes: usize,
     values: Vec<Vec<Value>>,
     /// The block each lane came from.
     from: Vec<usize>,
     /// The block at which a block's ways meet again; `blocks.len()`: only at
     /// the end.
-    meet: Vec<usize>,
+    meet: &'a [usize],
     steps: usize,
 }
 
-/// Runs the program for one wave of `lanes`, all of its thread group. An
-/// error is what no driver owes it: a branch on an undefined value, a loop
-/// without end.
-pub fn run(m: &Module, host: &mut Host<'_>, lanes: usize) -> Result<(), String> {
-    let mut values = vec![vec![NOTHING; lanes]; m.value_types.len()];
-    for (i, _) in m.constants.iter().enumerate() {
-        let v = constant(m, m.first_constant + i);
-        values[m.first_constant + i] = vec![v; lanes];
-    }
-    let mut run = Run {
-        m,
-        host,
-        lanes,
-        values,
-        from: vec![usize::MAX; lanes],
-        meet: meets(m),
-        steps: 0,
+/// Runs the program for one thread group of `threads` on `memory`, and gives
+/// back what it leaves there. An error is what no driver owes it: a branch on
+/// an undefined value, a loop without end, a barrier some waves miss.
+pub fn run(
+    m: &Module,
+    host: Host,
+    threads: usize,
+    memory: Vec<Option<u32>>,
+) -> Result<Vec<Option<u32>>, String> {
+    let waves = threads / host.lanes;
+    let globals = m.globals.iter().map(|g| match g.init {
+        Some(init) => match &m.constants[init - m.first_constant].1 {
+            Constant::Aggregate(parts) => parts
+                .iter()
+                .map(|&p| constant(m, p)[0].map(|x| x as u32))
+                .collect(),
+            _ => panic!("a constant table"),
+        },
+        None => vec![None; g.len],
+    });
+    let shared = Shared {
+        group: Mutex::new(Group {
+            memory,
+            globals: globals.collect(),
+            turn: 0,
+            state: vec![State::Runs; waves],
+        }),
+        turns: Condvar::new(),
     };
-    run.go(0, &mut vec![true; lanes], m.blocks.len())
+    let meet = meets(m);
+    let wave = &|wave: usize| {
+        shared.wait(wave);
+        let place = if host.last_first {
+            waves - 1 - wave
+        } else {
+            wave
+        };
+        let lanes = host.lanes;
+        let mut values = vec![vec![NOTHING; lanes]; m.value_types.len()];
+        for id in m.first_constant..m.first_constant + m.constants.len() {
+            values[id] = vec![constant(m, id); lanes];
+        }
+        for global in 0..m.globals.len() {
+            values[global] = vec![one(Some((global as u64) << 32)); lanes];
+        }
+        let from = vec![usize::MAX; lanes];
+        let first = place * lanes;
+        let mut run = Run {
+            m,
+            host,
+            shared: &shared,
+            wave,
+            first,
+            lanes,
+            values,
+            from,
+            meet: &meet,
+            steps: 0,
+        };
+        // A panic must not leave the other waves waiting for their turn.
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            run.go(0, &mut vec![true; lanes], m.blocks.len())
+        }));
+        let stopped = shared.stop(wave, State::Done);
+        ran.unwrap_or_else(|panic| resume_unwind(panic))
+            .and(stopped)
+    };
+    if waves == 1 {
+        wave(0)?;
+    } else {
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..waves).map(|w| s.spawn(move || wave(w))).collect();
+            let all: Vec<_> = all.into_iter().map(|w| w.join().expect("a wave")).collect();
+            all.into_iter().collect::<Result<(), String>>()
+        })?;
+    }
+    Ok(shared
+        .group
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .memory)
 }
 
 fn constant(m: &Module, id: usize) -> Value {
@@ -146,16 +289,16 @@ fn meets(m: &Module) -> Vec<usize> {
         .collect()
 }
 
-impl Run<'_, '_> {
+impl Run<'_> {
     /// Runs the lanes of `active` from `block` until they get to `stop`.
     /// Those that return on the way are in `active` no longer.
-    fn go(&mut self, mut block: usize, active: &mut Vec<bool>, stop: usize) -> Result<(), String> {
+    fn go(&mut self, mut block: usize, active: &mut [bool], stop: usize) -> Result<(), String> {
         while block != stop {
             self.steps += 1;
             if self.steps == 100_000 {
                 return Err("it does not end".into());
             }
-            self.block(block, active);
+            self.block(block, active)?;
             let m = self.m;
             match m.blocks[block].end {
                 End::Return => {
@@ -205,7 +348,7 @@ impl Run<'_, '_> {
         }
     }
 
-    fn block(&mut self, block: usize, active: &[bool]) {
+    fn block(&mut self, block: usize, active: &[bool]) -> Result<(), String> {
         let m = self.m;
         let insts = &m.blocks[block].insts;
         // A block's phis are read together, before any of them is written.
@@ -222,7 +365,10 @@ impl Run<'_, '_> {
                 let way = ways
                     .iter()
                     .find(|w| w.1 == self.from[lane])
-                    .expect("a phi's way in");
+                    .ok_or_else(|| {
+                        let (id, from) = (inst.id.unwrap(), self.from[lane]);
+                        format!("phi %{id} of block {block} has no way in from {from}")
+                    })?;
                 read.push((inst.id.unwrap(), lane, self.values[way.0][lane]));
             }
         }
@@ -230,8 +376,9 @@ impl Run<'_, '_> {
             self.values[id][lane] = value;
         }
         for inst in &insts[phis..] {
-            self.inst(inst, active);
+            self.inst(inst, active)?;
         }
+        Ok(())
     }
 
     fn width(&self, value: usize) -> u32 {
@@ -250,7 +397,7 @@ impl Run<'_, '_> {
         )
     }
 
-    fn inst(&mut self, inst: &Inst, active: &[bool]) {
+    fn inst(&mut self, inst: &Inst, active: &[bool]) -> Result<(), String> {
         if let Op::Call(f, args) = &inst.op {
             return self.call(inst, self.m.function(*f), args, active);
         }
@@ -311,10 +458,63 @@ impl Run<'_, '_> {
                     None => NOTHING,
                 },
                 Op::Extract(a, part) => one(self.values[*a][lane][*part]),
+                Op::Element(p, index) => one(v(*p).zip(v(*index)).map(|(p, i)| p + (i & mask(32)))),
+                Op::Load(p) => one(self.global(v(*p), |x| *x)?),
+                Op::Store(p, x) => {
+                    let x = v(*x).map(|x| x as u32);
+                    self.global(v(*p), |to| {
+                        *to = x;
+                        None
+                    })?;
+                    continue;
+                }
+                Op::Atomic(p, x, op) => {
+                    let x = v(*x).map(|x| x as u32);
+                    one(self.global(v(*p), |at| {
+                        let old = *at;
+                        *at = match op {
+                            0 => x,
+                            _ => old.zip(x).map(|(old, x)| atomic(*op, old, x)),
+                        };
+                        old
+                    })?)
+                }
+                Op::Exchange(p, expected, new) => {
+                    let (expected, new) =
+                        (v(*expected).map(|x| x as u32), v(*new).map(|x| x as u32));
+                    let old = self.global(v(*p), |at| {
+                        let old = *at;
+                        *at = match (old, expected) {
+                            (Some(old), Some(expected)) if old != expected => Some(old),
+                            (Some(_), Some(_)) => new,
+                            _ => None,
+                        };
+                        old
+                    })?;
+                    let same = old.zip(expected).map(|(old, e)| (old as u32 == e).into());
+                    [old, same, None, None, None]
+                }
                 Op::Phi(_) | Op::Call(..) => unreachable!(),
             };
             self.values[inst.id.unwrap()][lane] = result;
         }
+        Ok(())
+    }
+
+    /// The dword of a variable at address `p`.
+    fn global(
+        &self,
+        p: Option<u64>,
+        with: impl FnOnce(&mut Option<u32>) -> Option<u32>,
+    ) -> Result<Option<u64>, String> {
+        let p = p.ok_or("an undefined address of shared memory")?;
+        let mut group = self.shared.lock();
+        let global = &mut group.globals[(p >> 32) as usize];
+        let at = (p & mask(32)) as usize;
+        let dword = global
+            .get_mut(at)
+            .ok_or(format!("shared memory past its end: dword {at}"))?;
+        Ok(with(dword).map(u64::from))
     }
 
     /// A float as arithmetic takes it.
@@ -343,8 +543,25 @@ impl Run<'_, '_> {
         })
     }
 
-    fn call(&mut self, inst: &Inst, name: &str, args: &[usize], active: &[bool]) {
+    fn call(
+        &mut self,
+        inst: &Inst,
+        name: &str,
+        args: &[usize],
+        active: &[bool],
+    ) -> Result<(), String> {
         let op = constant(self.m, args[0])[0].expect("an operation's number");
+        if op == 80 {
+            // A barrier of the thread group, if its mode says so.
+            if constant(self.m, args[1])[0].expect("a barrier's mode") & 1 != 0 {
+                if active.contains(&false) {
+                    return Err("a barrier not every lane comes to".into());
+                }
+                self.shared.stop(self.wave, State::AtBarrier)?;
+                self.shared.wait(self.wave);
+            }
+            return Ok(());
+        }
         let lanes: Vec<usize> = (0..self.lanes).filter(|&l| active[l]).collect();
         // What the wave's lanes make together.
         let gather = |run: &Self| -> Vec<Option<u64>> {
@@ -364,7 +581,8 @@ impl Run<'_, '_> {
                         .zip(&lanes)
                         .fold(0, |bits, (&vote, &lane)| bits | vote << lane)
                 });
-                [votes, Some(0), Some(0), Some(0), None]
+                let [low, high] = [0, 32].map(|at| votes.map(|v| v >> at & mask(32)));
+                [low, high, Some(0), Some(0), None]
             }),
             // waveReadLaneFirst
             118 => Some(self.values[args[1]][lanes[0]]),
@@ -483,8 +701,9 @@ impl Run<'_, '_> {
                     r
                 }
                 // threadIdInGroup, flattenedThreadIdInGroup
-                95 => one(Some(if v(1) == Some(0) { lane as u64 } else { 0 })),
-                96 | 111 => one(Some(lane as u64)),
+                95 if v(1) != Some(0) => one(Some(0)),
+                95 | 96 => one(Some((self.first + lane) as u64)),
+                111 => one(Some(lane as u64)),
                 110 => one(Some((lane == lanes[0]).into())),
                 112 => one(Some(self.lanes as u64)),
                 // waveReadLaneAt: of a lane that runs.
@@ -503,7 +722,7 @@ impl Run<'_, '_> {
                             Handle::ViewTable => Some(VIEW),
                             Handle::ViewShifts => Some(0),
                             // Past the end reads as zero.
-                            Handle::View => match self.host.memory.get(at / 4 + i) {
+                            Handle::View => match self.shared.lock().memory.get(at / 4 + i) {
                                 Some(word) => word.map(u64::from),
                                 None => Some(0),
                             },
@@ -521,7 +740,7 @@ impl Run<'_, '_> {
                     let wanted = v(8).expect("a store's mask");
                     let words: Vec<_> = (0..4).map(|i| w(4 + i)).collect();
                     for i in (0..4).filter(|i| wanted >> i & 1 != 0) {
-                        if let Some(word) = self.host.memory.get_mut(at / 4 + i) {
+                        if let Some(word) = self.shared.lock().memory.get_mut(at / 4 + i) {
                             *word = words[i];
                         }
                     }
@@ -549,6 +768,7 @@ impl Run<'_, '_> {
                 self.values[id][lane] = result;
             }
         }
+        Ok(())
     }
 
     fn handle(&self, v: Option<u64>) -> Option<Handle> {
@@ -559,6 +779,21 @@ impl Run<'_, '_> {
             4 => Handle::View,
             _ => return None,
         })
+    }
+}
+
+fn atomic(op: u64, old: u32, x: u32) -> u32 {
+    match op {
+        1 => old.wrapping_add(x),
+        2 => old.wrapping_sub(x),
+        3 => old & x,
+        5 => old | x,
+        6 => old ^ x,
+        7 => (old as i32).max(x as i32) as u32,
+        8 => (old as i32).min(x as i32) as u32,
+        9 => old.max(x),
+        10 => old.min(x),
+        op => panic!("atomic operation {op}"),
     }
 }
 

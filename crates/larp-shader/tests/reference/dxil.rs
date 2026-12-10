@@ -2,7 +2,7 @@
 //!
 //! Written against LLVM's bitcode format and not the translator's writer, so
 //! that what is run is what a driver is given. Only what the tested programs
-//! need is read (unabbreviated records, no shared memory); anything else stops
+//! need is read (unabbreviated records, globals of dwords); anything else stops
 //! the test.
 
 use larp_shader::{Container, FourCC};
@@ -39,6 +39,13 @@ pub enum Op {
     Call(usize, Vec<usize>),
     /// (value, block) for each way in.
     Phi(Vec<(usize, usize)>),
+    /// The address of an array's element.
+    Element(usize, usize),
+    Load(usize),
+    Store(usize, usize),
+    Atomic(usize, usize, u64),
+    /// Address, expected, new.
+    Exchange(usize, usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -63,9 +70,18 @@ pub struct Block {
     pub end: End,
 }
 
+/// A variable: an array of dwords shared by the thread group, or a constant.
+#[derive(Debug)]
+pub struct Global {
+    pub len: usize,
+    pub init: Option<usize>,
+}
+
 #[derive(Debug, Default)]
 pub struct Module {
     pub types: Vec<Type>,
+    /// By value id, which they have the first of.
+    pub globals: Vec<Global>,
     /// The name of every function, by value id.
     pub functions: Vec<(usize, String)>,
     /// (type, constant), the first with the id `first_constant`.
@@ -189,6 +205,15 @@ impl Module {
         for item in all {
             match item {
                 Item::Block(17, types) => self.types(types),
+                Item::Record(7, r) => {
+                    let Type::Array(len, of) = self.types[r[0] as usize] else {
+                        panic!("a global")
+                    };
+                    assert_eq!(self.types[of], Type::Int(32), "a global's elements");
+                    let init = (r[2] != 0).then(|| r[2] as usize - 1);
+                    self.globals.push(Global { len, init });
+                    self.value_types.push(usize::MAX);
+                }
                 Item::Record(8, r) => {
                     self.functions.push((self.value_types.len(), String::new()));
                     self.value_types.push(r[0] as usize);
@@ -324,6 +349,24 @@ impl Module {
                         .chunks(2)
                         .map(|w| ((next as i64 - signed(w[0])) as usize, w[1] as usize));
                     (r[0] as usize, Op::Phi(ways.collect()))
+                }
+                43 => {
+                    let ty = find(&self.types, Type::Pointer).expect("a pointer type");
+                    assert_eq!(r.len(), 5, "an element of an array");
+                    (ty, Op::Element(v(2), v(4)))
+                }
+                20 => (r[1] as usize, Op::Load(v(0))),
+                44 => (
+                    find(&self.types, Type::Void).expect("void"),
+                    Op::Store(v(0), v(1)),
+                ),
+                38 => (type_of(v(1)), Op::Atomic(v(0), v(1), r[2])),
+                46 => {
+                    let pair = self.types.iter().position(|t| {
+                        matches!(t, Type::Struct(f) if f.len() == 2 && f[0] == type_of(v(2))
+                            && self.types[f[1]] == Type::Int(1))
+                    });
+                    (pair.expect("{i32, i1}"), Op::Exchange(v(0), v(1), v(2)))
                 }
                 code => panic!("instruction record {code}"),
             };

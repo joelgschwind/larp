@@ -38,7 +38,7 @@
 //! are dominated by the writers of those bits, and for a value carried around a loop by a
 //! join the writers must dominate the join.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -332,10 +332,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     };
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // where each value is written (program inputs: nowhere, before everything)
-    let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
+    let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::default();
     // the VGPR values made of scalars, and the compares' answers (by the mask's low dword)
-    let mut tags: HashMap<Value, Tag> = HashMap::new();
-    let mut answers: HashMap<Value, Tag> = HashMap::new();
+    let mut tags: HashMap<Value, Tag> = HashMap::default();
+    let mut answers: HashMap<Value, Tag> = HashMap::default();
     for &b in &order {
         let block = &p.blocks[b];
         for phi in &block.phis {
@@ -525,13 +525,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             }
             // What the read is made of, and whether every lane of the console wave that
             // holds it holds the same: see [`alike`].
-            match alike(p, &def, &regions, w, b) {
-                Ok((needed, compares)) => {
-                    made.reads.insert((b, i));
-                    made.needed.extend(needed);
-                    made.compares.extend(compares);
-                }
-                Err(_) => {}
+            if let Ok((needed, compares)) = alike(p, &def, &regions, w, b) {
+                made.reads.insert((b, i));
+                made.needed.extend(needed);
+                made.compares.extend(compares);
             }
         }
     }
@@ -570,8 +567,8 @@ fn alike(
             .filter_map(|r| inst.read(r))
             .collect::<Vec<Value>>()
     };
-    let (mut needed, mut compares) = (HashSet::new(), HashSet::new());
-    let mut seen: HashSet<(Value, usize)> = HashSet::new();
+    let (mut needed, mut compares) = (HashSet::default(), HashSet::default());
+    let mut seen: HashSet<(Value, usize)> = HashSet::default();
     let mut work = vec![(w, at)];
     while let Some((v, u)) = work.pop() {
         if !seen.insert((v, u)) {

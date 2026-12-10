@@ -1,15 +1,16 @@
 //! A reference for the console's shader code: what AMD documents its
 //! instructions to do ("RDNA 1.0 Instruction Set Architecture"), one wave of
-//! 32 lanes, as plainly as it can be written.
+//! 32 or 64 lanes, as plainly as it can be written.
 //!
 //! It shares nothing with the translator: a program is made of [`Inst`]s,
 //! which hold their encoding for the translator and their meaning for
 //! [`run`]. The encodings' numbers were checked with LLVM's assembler
 //! (`llvm-mc -mcpu=gfx1013`).
 
-use crate::console::LANES;
+/// The most lanes a wave has.
+const MOST: usize = 64;
 
-/// Scalar registers with a name.
+/// Scalar registers with a name. Masks take two in a wave of 64.
 pub const VCC: u8 = 106;
 pub const EXEC: u8 = 126;
 
@@ -114,6 +115,14 @@ pub enum Inst {
     /// `v[d:d+1]` from `v[a:a+1]`: left, right, right with the sign.
     Shift64(u32, u8, Src, u8),
     ReadFirstLane(u8, u8),
+    /// A mask register of two, or of the second alone.
+    Mask(MaskOp, u8, Lanes, Lanes),
+    /// Into a scalar register: how many lanes a mask has, the first of them
+    /// (all ones if it has none).
+    CountLanes(u8, u8),
+    FirstLane(u8, u8),
+    /// Into a vector register: how many lanes a mask has below the lane.
+    LanesBelow(u8, u8),
     Scalar(Scalar, u8, Src, Src),
     ScalarCompare(Order, Src, Src),
     /// EXEC combined with a mask, the old one saved: and, and-not of the
@@ -132,6 +141,20 @@ pub enum Inst {
     End,
 }
 
+/// A mask as an operand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lanes {
+    All,
+    Of(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaskOp {
+    Move,
+    And,
+    Or,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SaveExec {
     And,
@@ -147,8 +170,8 @@ pub enum When {
 }
 
 impl Inst {
-    /// Its words, a branch's distance left out.
-    fn words(&self) -> Vec<u32> {
+    /// Its words for a wave of 64 or of 32, a branch's distance left out.
+    fn words(&self, wide: bool) -> Vec<u32> {
         let vop3 = |op: u32, d: u8, s: [u32; 3], sdst: u8| {
             let first = 0x35 << 26 | op << 16 | u32::from(sdst) << 8 | u32::from(d);
             vec![first, s[0] | s[1] << 9 | s[2] << 18]
@@ -224,10 +247,41 @@ impl Inst {
                     &[a, b],
                 )
             }
+            Inst::Mask(op, d, a, b) => {
+                let code = |l: Lanes| match l {
+                    Lanes::All => 193,
+                    Lanes::Of(n) => u32::from(n),
+                };
+                let (d, wide) = (u32::from(d) << 16, u32::from(wide));
+                vec![match op {
+                    MaskOp::Move => 0xBE80_0000 | d | (3 + wide) << 8 | code(a),
+                    _ => {
+                        let op = if op == MaskOp::And { 0x0E } else { 0x10 };
+                        0x8000_0000 | (op + wide) << 23 | d | code(b) << 8 | code(a)
+                    }
+                }]
+            }
+            Inst::CountLanes(d, a) | Inst::FirstLane(d, a) => {
+                let op = if matches!(self, Inst::CountLanes(..)) {
+                    0x0F
+                } else {
+                    0x13
+                };
+                vec![0xBE80_0000 | u32::from(d) << 16 | (op + u32::from(wide)) << 8 | u32::from(a)]
+            }
+            Inst::LanesBelow(d, a) => {
+                let mut words = vop3(0x365, d, [S(a).code(), K(0).code(), 0], 0);
+                if wide {
+                    words.extend(vop3(0x366, d, [S(a + 1).code(), V(d).code(), 0], 0));
+                }
+                words
+            }
             Inst::SaveExec(kind, d, a) => {
-                let op = match kind {
-                    SaveExec::And => 0x3C,
-                    SaveExec::AndNot2 => 0x3F,
+                let op = match (kind, wide) {
+                    (SaveExec::And, false) => 0x3C,
+                    (SaveExec::AndNot2, false) => 0x3F,
+                    (SaveExec::And, true) => 0x24,
+                    (SaveExec::AndNot2, true) => 0x27,
                 };
                 vec![0xBE80_0000 | u32::from(d) << 16 | op << 8 | u32::from(a)]
             }
@@ -259,9 +313,9 @@ fn buffer(op: u32, v: u8, offset: u32) -> Vec<u32> {
     ]
 }
 
-/// The program's machine code.
-pub fn assemble(program: &[Inst]) -> Vec<u32> {
-    let words: Vec<Vec<u32>> = program.iter().map(Inst::words).collect();
+/// The program's machine code for a wave of `lanes`.
+pub fn assemble(program: &[Inst], lanes: usize) -> Vec<u32> {
+    let words: Vec<Vec<u32>> = program.iter().map(|i| i.words(lanes == 64)).collect();
     let mut at = vec![0];
     for w in &words {
         at.push(at[at.len() - 1] + w.len());
@@ -278,32 +332,75 @@ pub fn assemble(program: &[Inst]) -> Vec<u32> {
 }
 
 /// A wave's registers.
-pub struct Wave<'a> {
-    pub v: Vec<[u32; LANES]>,
-    pub s: [u32; 128],
-    pub scc: bool,
-    pub memory: &'a mut [u32],
+struct Wave<'a> {
+    /// The lanes that ran when each scalar register was last written, SCC
+    /// behind them; and the lanes that wrote each vector register.
+    s_for: [Option<u64>; 129],
+    v_for: [u64; 64],
+    lanes: usize,
+    v: Vec<[u32; MOST]>,
+    s: [u32; 128],
+    scc: bool,
+    memory: &'a mut [u32],
 }
 
-/// Runs the program on one wave. `None` if it takes too long.
-pub fn run(program: &[Inst], constants: [u32; 4], memory: &mut [u32]) -> Option<()> {
+impl Inst {
+    /// Whether a lane's result depends on other lanes.
+    pub fn is_across(&self) -> bool {
+        matches!(
+            self,
+            Inst::ReadFirstLane(..)
+                | Inst::CountLanes(..)
+                | Inst::FirstLane(..)
+                | Inst::LanesBelow(..)
+        )
+    }
+}
+
+/// Why a program is no test.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stop {
+    /// It takes too long.
+    Endless,
+    /// It reads what no compiler lets it: a register nothing wrote, or a
+    /// scalar one written while only some of the lanes ran that run now. The
+    /// console has one value there for all lanes; a shader's source, and so
+    /// the translation, has one for each way the lanes took.
+    Unfounded,
+}
+
+/// Runs the program on one wave of `lanes`.
+pub fn run(
+    program: &[Inst],
+    lanes: usize,
+    constants: [u32; 4],
+    memory: &mut [u32],
+) -> Result<(), Stop> {
     let mut w = Wave {
-        v: vec![[0; LANES]; 64],
+        s_for: [None; 129],
+        v_for: [0; 64],
+        lanes,
+        v: vec![[0; MOST]; 64],
         s: [0; 128],
         scc: false,
         memory,
     };
+    w.s_for[..5].fill(Some(u64::MAX));
+    w.v_for[0] = u64::MAX;
     w.s[..4].copy_from_slice(&constants);
-    w.s[usize::from(EXEC)] = u32::MAX;
+    w.set_lanes(EXEC, u64::MAX);
     w.v[0] = std::array::from_fn(|lane| lane as u32);
     let mut at = 0;
     for _ in 0..50_000 {
-        let inst = &program[at];
+        let inst = program.get(at).ok_or(Stop::Unfounded)?;
         at += 1;
+        if !w.founded(inst) {
+            return Err(Stop::Unfounded);
+        }
         match inst {
-            Inst::End => return Some(()),
+            Inst::End => return Ok(()),
             Inst::Branch(when, to) => {
-                let exec = w.s[usize::from(EXEC)];
+                let exec = w.mask(EXEC);
                 let taken = match when {
                     When::Always => true,
                     When::Scc(is) => w.scc == *is,
@@ -317,10 +414,122 @@ pub fn run(program: &[Inst], constants: [u32; 4], memory: &mut [u32]) -> Option<
             inst => w.step(inst),
         }
     }
-    None
+    Err(Stop::Endless)
 }
 
 impl Wave<'_> {
+    /// Whether everything `inst` reads was written for the lanes that run
+    /// ([`Stop::Unfounded`]); notes what it writes. Masks hold a bit of each
+    /// lane's own: those need only have been written.
+    fn founded(&mut self, inst: &Inst) -> bool {
+        const SCC: usize = 128;
+        let exec = self.mask(EXEC);
+        let (mut sources, mut masks, mut scc) = (Vec::new(), Vec::new(), false);
+        // Vector and scalar registers written, a mask, and SCC (by a mask
+        // operation: not to be read).
+        let (mut v, mut s, mut mask, mut sets_scc) = (vec![], None, None, None);
+        match *inst {
+            Inst::Vector(i, d, all) => {
+                sources.extend(&all[..i.sources]);
+                v.push(d);
+            }
+            Inst::Compare(_, d, a, b) => {
+                sources.extend([a, b]);
+                mask = Some(d);
+            }
+            Inst::Choose(d, a, b, m) => {
+                sources.extend([a, b]);
+                masks.push(m);
+                v.push(d);
+            }
+            Inst::Carry(_, d, out, a, b, carry) => {
+                sources.extend([a, b]);
+                masks.extend(carry);
+                v.push(d);
+                mask = Some(out);
+            }
+            Inst::MulAdd64(d, out, a, b, c) => {
+                sources.extend([a, b, V(c), V(c + 1)]);
+                v.extend([d, d + 1]);
+                mask = Some(out);
+            }
+            Inst::Shift64(_, d, by, a) => {
+                sources.extend([by, V(a), V(a + 1)]);
+                v.extend([d, d + 1]);
+            }
+            Inst::ReadFirstLane(d, a) => {
+                sources.push(V(a));
+                s = Some(d);
+            }
+            Inst::Mask(op, d, a, b) => {
+                let used = if op == MaskOp::Move {
+                    &[a][..]
+                } else {
+                    &[a, b]
+                };
+                masks.extend(used.iter().filter_map(|l| match l {
+                    Lanes::All => None,
+                    Lanes::Of(n) => Some(*n),
+                }));
+                mask = Some(d);
+                sets_scc = (op != MaskOp::Move).then_some(None);
+            }
+            Inst::CountLanes(d, m) | Inst::FirstLane(d, m) => {
+                masks.push(m);
+                s = Some(d);
+                sets_scc = matches!(inst, Inst::CountLanes(..)).then_some(None);
+            }
+            Inst::LanesBelow(d, m) => {
+                masks.push(m);
+                v.push(d);
+            }
+            Inst::Scalar(i, d, a, b) => {
+                sources.push(a);
+                sources.extend((i.sources == 2).then_some(b));
+                scc = ["s_addc_u32", "s_subb_u32", "s_cselect_b32"].contains(&i.name);
+                s = Some(d);
+                sets_scc = (i.made)(0, 0, false).1.map(|_| Some(exec));
+            }
+            Inst::ScalarCompare(_, a, b) => {
+                sources.extend([a, b]);
+                sets_scc = Some(Some(exec));
+            }
+            Inst::SaveExec(_, d, a) => {
+                masks.push(a);
+                mask = Some(d);
+                sets_scc = Some(None);
+            }
+            Inst::Branch(when, _) => scc = matches!(when, When::Scc(_)),
+            Inst::Load(d, _) => {
+                sources.push(V(1));
+                v.push(d);
+            }
+            Inst::Store(a, _) => sources.extend([V(a), V(1)]),
+            Inst::LoadDescriptor => sources.push(S(5)),
+            Inst::Float(..) | Inst::FloatCompare(..) | Inst::End => {}
+        }
+        let for_now = |written: Option<u64>| written.is_some_and(|w| exec & !w == 0);
+        let good = sources.iter().all(|source| match *source {
+            V(n) => exec & !self.v_for[usize::from(n)] == 0,
+            S(n) => for_now(self.s_for[usize::from(n)]),
+            K(_) => true,
+        }) && masks
+            .iter()
+            .all(|&m| m == EXEC || self.s_for[usize::from(m)].is_some())
+            && (!scc || for_now(self.s_for[SCC]));
+        for d in v {
+            self.v_for[usize::from(d)] |= exec;
+        }
+        if let Some(d) = s {
+            self.s_for[usize::from(d)] = Some(exec);
+        }
+        if let Some(d) = mask {
+            self.s_for[usize::from(d)] = Some(u64::MAX);
+        }
+        self.s_for[SCC] = sets_scc.unwrap_or(self.s_for[SCC]);
+        good
+    }
+
     fn get(&self, s: Src, lane: usize) -> u32 {
         match s {
             V(n) => self.v[usize::from(n)][lane],
@@ -329,19 +538,38 @@ impl Wave<'_> {
         }
     }
 
+    /// The mask in a register, or in two.
+    fn mask(&self, n: u8) -> u64 {
+        let n = usize::from(n);
+        let high = if self.lanes == 64 {
+            u64::from(self.s[n + 1]) << 32
+        } else {
+            0
+        };
+        u64::from(self.s[n]) | high
+    }
+
+    fn set_lanes(&mut self, n: u8, mask: u64) {
+        let n = usize::from(n);
+        self.s[n] = mask as u32;
+        if self.lanes == 64 {
+            self.s[n + 1] = (mask >> 32) as u32;
+        }
+    }
+
     fn lanes(&self) -> impl Iterator<Item = usize> + use<> {
-        let exec = self.s[usize::from(EXEC)];
-        (0..LANES).filter(move |l| exec >> l & 1 != 0)
+        let exec = self.mask(EXEC);
+        (0..self.lanes).filter(move |l| exec >> l & 1 != 0)
     }
 
     fn bit(&self, mask: u8, lane: usize) -> bool {
-        self.s[usize::from(mask)] >> lane & 1 != 0
+        self.mask(mask) >> lane & 1 != 0
     }
 
     /// Writes a mask: a lane that does not run gets 0.
     fn set_mask(&mut self, d: u8, of: impl Fn(&Self, usize) -> bool) {
-        let mask = self.lanes().fold(0, |m, l| m | u32::from(of(self, l)) << l);
-        self.s[usize::from(d)] = mask;
+        let mask = self.lanes().fold(0, |m, l| m | u64::from(of(self, l)) << l);
+        self.set_lanes(d, mask);
     }
 
     fn step(&mut self, inst: &Inst) {
@@ -412,14 +640,48 @@ impl Wave<'_> {
             Inst::ScalarCompare(order, a, b) => {
                 self.scc = order.holds(self.get(a, 0), self.get(b, 0));
             }
+            Inst::Mask(op, d, a, b) => {
+                let of = |l: Lanes| match l {
+                    Lanes::All => u64::MAX,
+                    Lanes::Of(n) => self.mask(n),
+                };
+                let r = match op {
+                    MaskOp::Move => of(a),
+                    MaskOp::And => of(a) & of(b),
+                    MaskOp::Or => of(a) | of(b),
+                };
+                self.set_lanes(d, r);
+                if op != MaskOp::Move {
+                    self.scc = self.mask(d) != 0;
+                }
+            }
+            Inst::CountLanes(d, a) => {
+                let count = self.mask(a).count_ones();
+                self.s[usize::from(d)] = count;
+                self.scc = count != 0;
+            }
+            Inst::FirstLane(d, a) => {
+                let mask = self.mask(a);
+                self.s[usize::from(d)] = if mask == 0 {
+                    u32::MAX
+                } else {
+                    mask.trailing_zeros()
+                };
+            }
+            Inst::LanesBelow(d, a) => {
+                let mask = self.mask(a);
+                for l in self.lanes() {
+                    self.v[usize::from(d)][l] = (mask & ((1 << l) - 1)).count_ones();
+                }
+            }
             Inst::SaveExec(kind, d, a) => {
-                let (exec, a) = (self.s[usize::from(EXEC)], self.s[usize::from(a)]);
+                let (exec, a) = (self.mask(EXEC), self.mask(a));
                 let new = match kind {
                     SaveExec::And => a & exec,
                     SaveExec::AndNot2 => a & !exec,
                 };
-                self.s[usize::from(d)] = exec;
-                self.s[usize::from(EXEC)] = new;
+                self.set_lanes(d, exec);
+                self.set_lanes(EXEC, new);
                 self.scc = new != 0;
             }
             Inst::Load(v, offset) => {

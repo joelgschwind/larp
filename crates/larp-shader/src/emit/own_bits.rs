@@ -38,7 +38,7 @@
 //! left to the forms of the program in which every lane runs that code (`emit`'s retries: the
 //! skips left out, the branches around it taken wave-wide), where the halves do exchange.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet, PerValue};
 
 use super::wave::{self, Op, Shape};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -86,7 +86,7 @@ struct Ctx<'a> {
     st: &'a Structured,
     users: HashMap<Value, Vec<User>>,
     /// The instruction writing each value.
-    def: HashMap<Value, (usize, usize)>,
+    def: PerValue<(usize, usize)>,
     /// Values an instruction reads, directly or through joins.
     live: HashSet<Value>,
     idom: Vec<usize>,
@@ -178,22 +178,18 @@ fn effect(inst: &Inst) -> bool {
 
 impl Ctx<'_> {
     fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
-        let mut users: HashMap<Value, Vec<User>> = HashMap::new();
-        let mut def = HashMap::new();
-        let mut live: HashSet<Value> = HashSet::new();
+        let mut users: HashMap<Value, Vec<User>> = HashMap::default();
+        let mut live: HashSet<Value> = HashSet::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
                 for &a in &phi.args {
                     users.entry(a).or_default().push(User::Phi(b, k));
                 }
             }
-            for (i, inst) in block.insts.iter().enumerate() {
+            for i in 0..block.insts.len() {
                 for v in used(p, st, b, i) {
                     users.entry(v).or_default().push(User::Inst(b, i));
                     live.insert(v);
-                }
-                for &(_, w) in &inst.writes {
-                    def.insert(w, (b, i));
                 }
             }
         }
@@ -222,7 +218,7 @@ impl Ctx<'_> {
             p,
             st,
             users,
-            def,
+            def: p.made(),
             live,
             idom,
             sections,
@@ -357,8 +353,8 @@ impl Ctx<'_> {
             return Err((here, MASK));
         }
         // ---- the bits still to visit, and the loop's own steps ----
-        let mut rem: HashSet<Value> = HashSet::from([t]);
-        let mut pattern: HashSet<(usize, usize)> = HashSet::new();
+        let mut rem: HashSet<Value> = HashSet::from_iter([t]);
+        let mut pattern: HashSet<(usize, usize)> = HashSet::default();
         let mut alike: Vec<Value> = Vec::new();
         // an unguarded copy
         let copy = |u: (usize, usize)| -> Option<Value> {
@@ -543,7 +539,7 @@ impl Ctx<'_> {
             }
         }
         // the loop goes on while bits remain and is left when none does
-        let mut leaves: HashSet<usize> = HashSet::new();
+        let mut leaves: HashSet<usize> = HashSet::default();
         for &(scc, set_while_more) in &more {
             if !self.joins(scc).is_empty() {
                 return Err((head, USED));
@@ -620,7 +616,7 @@ impl Ctx<'_> {
         if tests.is_empty() {
             return Err((head, TEST));
         }
-        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::new(); tests.len()];
+        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::default(); tests.len()];
         // what a lane only reaches with its own bit set, in the round of that test
         let mut body_block = vec![false; n];
         for b in (0..n).filter(|&b| lp[b]) {
@@ -706,7 +702,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let mut seen: HashMap<Bool, bool> = HashMap::new();
+        let mut seen: HashMap<Bool, bool> = HashMap::default();
         let mut tainted = |b: Bool| -> bool {
             *seen
                 .entry(b)

@@ -30,7 +30,7 @@
 //!
 //! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use super::wave::{self, Shape};
 use crate::gfx10::{Fields, Operand};
@@ -98,7 +98,7 @@ impl Alike {
         let wave_any = |d: usize| st.wave_any.get(d).copied().flatten().is_some();
         let mut out = Vec::new();
         let mut made = vec![false; p.blocks.len()];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (d, region) in &self.regions {
             if self.together[*d]
                 || !needs
@@ -155,7 +155,7 @@ impl Alike {
                 made[b] = true;
             }
         };
-        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::new();
+        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::default();
         let mut work = vec![v];
         while let Some(v) = work.pop() {
             // (a value once: SSA values have one writer, and a loop's joins lead back to
@@ -346,8 +346,8 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()).map(|b| (b, between(b))).collect();
     // ---- everything alike until a rule says otherwise ----
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut def: HashMap<Value, usize> = HashMap::new();
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut def: HashMap<Value, usize> = HashMap::default();
+    let mut same: HashSet<Value> = HashSet::default();
     for &(reg, v) in &p.inputs {
         // (the wave's scalars on entry; not the lanes' thread ids)
         if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
@@ -803,7 +803,7 @@ mod tests {
         ];
         let makers = |p: &Program, st: &Structured, a: &Alike, v: Value| -> Vec<usize> {
             let mut made = vec![false; p.blocks.len()];
-            a.makers(p, st, v, &mut made, &mut HashSet::new());
+            a.makers(p, st, v, &mut made, &mut HashSet::default());
             (0..made.len()).filter(|&b| made[b]).collect()
         };
         let (p, st, a) = analysed(&words, &listing, |_| Vec::new());
