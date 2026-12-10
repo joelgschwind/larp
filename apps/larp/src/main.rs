@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod digests;
 mod header;
 mod heap_events;
 mod hooks;
@@ -133,6 +134,14 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+        /// Only translate, and write a digest of every translation to this
+        /// file (hashes, nothing of the title).
+        #[arg(long, conflicts_with_all = ["validate", "pipelines", "list"])]
+        digests: Option<PathBuf>,
+        /// Only translate, and compare with such a file of another build;
+        /// fails if a translation differs.
+        #[arg(long, conflicts_with_all = ["validate", "pipelines", "list"])]
+        against: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -250,13 +259,19 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            digests,
+            against,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            let jobs = jobs.map(std::num::NonZeroUsize::get);
+            if digests.is_some() || against.is_some() {
+                return digests::run(paths, digests.as_deref(), against.as_deref(), jobs);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Run {
             exe,
