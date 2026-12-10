@@ -20,7 +20,7 @@
 //! (`structure::Structured::guards`), so every thread makes the same
 //! passes.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value};
@@ -121,7 +121,7 @@ pub(super) struct Counted<'a> {
 
 impl<'a> Counted<'a> {
     pub(super) fn new(p: &'a Program) -> Self {
-        let mut made = HashMap::new();
+        let mut made = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {

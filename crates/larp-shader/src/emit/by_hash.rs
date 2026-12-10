@@ -773,7 +773,7 @@ mod tests {
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::hash::HashSet::default();
             let twice: Vec<String> = table
                 .iter()
                 .filter(|&&h| !seen.insert(h))

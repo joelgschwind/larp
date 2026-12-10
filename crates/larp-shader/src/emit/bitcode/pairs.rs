@@ -26,7 +26,7 @@
 //! one, group memory, a barrier) is refused with its reason, and the program keeps its other
 //! forms.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use super::{Attr, Bin, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand, map_operands, pred, successors};
 
@@ -202,7 +202,7 @@ impl Module {
         // values and the values joined behind it vary, which can make more branches per-lane.
         let mut var = vec![false; count];
         let mut head: Vec<Option<usize>> = vec![None; n];
-        let mut join: HashMap<usize, usize> = HashMap::new();
+        let mut join: HashMap<usize, usize> = HashMap::default();
         loop {
             let mut changed = false;
             // values
@@ -290,7 +290,7 @@ impl Module {
         }
 
         // what the rewrite cannot carry
-        let mut ballots: HashSet<u32> = HashSet::new();
+        let mut ballots: HashSet<u32> = HashSet::default();
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
@@ -409,8 +409,8 @@ impl Module {
             head,
             join,
             joins,
-            map: HashMap::new(),
-            ballots: HashMap::new(),
+            map: HashMap::default(),
+            ballots: HashMap::default(),
             later: Vec::new(),
             lane: [lane_a, lane_b],
             flat: [flat_a, flat_b],
@@ -595,7 +595,7 @@ impl Pairing<'_> {
         let first_join = self.m.new_block();
         // the second lane's copy, from the instructions as they came
         let copy: HashMap<usize, usize> = region.iter().map(|&x| (x, self.m.new_block())).collect();
-        let mut local: HashMap<u32, V> = HashMap::new();
+        let mut local: HashMap<u32, V> = HashMap::default();
         for &x in &region {
             let cx = copy[&x];
             for i in self.m.blocks[x].phis.clone() {
