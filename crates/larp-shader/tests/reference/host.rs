@@ -284,14 +284,14 @@ impl Run<'_, '_> {
                         self.values[inst.id.unwrap()][lane] = one(r);
                         continue;
                     };
-                    one(v(*a).and_then(|x| match op {
-                        11 | 1 => Some(x),
-                        0 => Some(x & mask(to)),
-                        2 => Some(sign(x, from) as u64 & mask(to)),
+                    one(v(*a).map(|x| match op {
+                        11 | 1 => x,
+                        0 => x & mask(to),
+                        2 => sign(x, from) as u64 & mask(to),
                         // D3D's: what does not fit gives the nearest that
                         // does, a NaN 0 (`ftou`, `ftoi`), as Rust's.
-                        3 if to == 32 => Some((f32::from_bits(x as u32) as u32).into()),
-                        4 if to == 32 => Some((f32::from_bits(x as u32) as i32 as u32).into()),
+                        3 if to == 32 => (f32::from_bits(x as u32) as u32).into(),
+                        4 if to == 32 => (f32::from_bits(x as u32) as i32 as u32).into(),
                         op => panic!("cast {op} to an integer"),
                     }))
                 }

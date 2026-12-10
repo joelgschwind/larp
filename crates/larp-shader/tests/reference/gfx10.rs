@@ -594,10 +594,10 @@ pub const INTEGERS: &[Vector] = &[
     }),
     vector("v_mul_lo_u32", Vop3(0x169), 2, |a, b, _| a.wrapping_mul(b)),
     vector("v_mul_hi_u32", Vop3(0x16A), 2, |a, b, _| {
-        (u64::from(a) * u64::from(b) >> 32) as u32
+        ((u64::from(a) * u64::from(b)) >> 32) as u32
     }),
     vector("v_mul_hi_i32", Vop3(0x16C), 2, |a, b, _| {
-        (i64::from(a as i32) * i64::from(b as i32) >> 32) as u32
+        ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
     }),
     vector("v_bcnt_u32_b32", Vop3(0x364), 2, |a, b, _| {
         a.count_ones().wrapping_add(b)
@@ -736,11 +736,11 @@ pub const SCALARS: &[Scalar] = &[
     scalar("s_lshl3_add_u32", 2, 0x30, |a, b, _| shifted_add(a, 3, b)),
     scalar("s_lshl4_add_u32", 2, 0x31, |a, b, _| shifted_add(a, 4, b)),
     scalar("s_mul_hi_u32", 2, 0x35, |a, b, _| {
-        ((u64::from(a) * u64::from(b) >> 32) as u32, None)
+        (((u64::from(a) * u64::from(b)) >> 32) as u32, None)
     }),
     scalar("s_mul_hi_i32", 2, 0x36, |a, b, _| {
         (
-            (i64::from(a as i32) * i64::from(b as i32) >> 32) as u32,
+            ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32,
             None,
         )
     }),
