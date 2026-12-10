@@ -23,6 +23,14 @@ Both need a change to `shader_cache.rs`. Its text is part of the cache key, so a
 - **Keep a translation that cannot be saved.** If the cache folder is full or read-only, `cached` returns the write's error and drops the finished translation, so the pipeline that needs the shader is not made. It should use the translation and warn once.
 - **One file access less per shader.** A lookup first checks that the file exists and then opens it. Opening it directly saves a file access for every shader found. **Measure first**, on Windows with a virus scanner running.
 
+## Correctness of translated shaders (`larp-shader`)
+
+Found with the reference tests (`crates/larp-shader/tests/reference.rs`). Each changes translations, so each needs its own change, a count of the programs it touches (`larp translate --against`) and a test in the game.
+
+- **Loops end too early.** A translated loop is stopped after 128 rounds in a pixel program, 256 in a vertex or mesh program and 4,096 in a compute program (`count_iteration`), so that missing data cannot hang the graphics card. A genuine longer loop is cut short too. A diagnostics build with `LARP_LOOP_REPORT=1` names the programs it happens to.
+- **How a stopped loop leaves.** It leaves by a `ret` from the middle of the program. DXIL does not promise that the other lanes then still meet behind a branch around the loop; if a driver does not let them, operations across lanes see a part of the wave. No driver is known to do so. Leaving to the code behind the loop would not depend on it.
+- **Instructions refused:** `s_ff0_i32_b32`, and the overflow that `s_add_i32` and `s_sub_i32` leave in SCC. Only worth adding if a program of the title uses them.
+
 ## Thread-local data of the title (`larp-loader`, `tls.rs`)
 
 - **No call per access. Measure first.** The title reaches its thread-local data in 53,246 places, and each now calls a small routine of ours. The instruction it replaces could instead read one of the thread's own TLS slots (`gs:[0x1480 + 8 * slot]`, the same length), which saves a call and a return each time. The slot must then be set on every thread before title code runs there, including threads that existed before the image was mapped; one that is missed crashes. Needs a test in the game.
