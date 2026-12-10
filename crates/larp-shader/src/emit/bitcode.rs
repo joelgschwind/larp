@@ -686,6 +686,7 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
+        let _t = crate::times::at("DXIL: latches");
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
         if split {
@@ -861,6 +862,7 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        let _t = crate::times::at("DXIL: bitcode");
         let est_words = self
             .insts
             .len()

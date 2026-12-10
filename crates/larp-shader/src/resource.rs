@@ -204,6 +204,7 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
+        let _t = crate::times::at("resources: rest");
     let _zone = larp_tracy::zone!("shader: resource tracking");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
@@ -1120,6 +1121,7 @@ impl<'a> Tracer<'a> {
 
     /// The source of the descriptor operand `op` of `inst`, the instruction at `site`.
     fn descriptor(&self, inst: &Inst, op: &Operand, site: Site) -> Result<Source, &'static str> {
+        let _t = crate::times::at("resources: descriptor");
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };

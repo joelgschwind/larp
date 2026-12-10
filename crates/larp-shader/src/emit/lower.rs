@@ -113,14 +113,16 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+        let _t = crate::times::at("lower: rest");
     let _zone = larp_tracy::zone!("shader: lower");
-    let fixed = Fixed::new(parts);
+    let fixed = { let _t = crate::times::at("lower: set up"); Fixed::new(parts) };
     let mut bad = HashMap::default();
     let (mut ask, mut together, mut wavewise) = (HashSet::default(), HashSet::default(), HashSet::default());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        let made = { let _t = crate::times::at("lower: set up an attempt"); Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise) };
+        match made.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -903,6 +905,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+        let _t = crate::times::at("lower: regions");
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -1594,6 +1597,7 @@ enum Wave {
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
 pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+        let _t = crate::times::at("forms: wave local");
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
@@ -2905,7 +2909,7 @@ impl<'a> Lower<'a> {
                         if split && !own_barriers && !within(&once) {
                             let lane = half_lane(p, x.native);
                             if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
+                                lds_meet = Some((once.clone(), meet));
                                 lds_ok = true;
                             } else if !lds_ok
                                 && let Some(meet) = lds_meetings(p, x.st, &all, lane)
@@ -2940,7 +2944,10 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
-                                exchange = Some((s.lds_dwords, group <= 32, all));
+                                let fix = crate::times::LOOP_FIX.load(std::sync::atomic::Ordering::Relaxed);
+                                if once != all { crate::times::count("exchange in a lane's own loop possible", 1); }
+                                let blocks = if !fix || group <= 32 || alike.is_some() { all } else { once };
+                                exchange = Some((s.lds_dwords, group <= 32, blocks));
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
@@ -3348,6 +3355,7 @@ impl<'a> Lower<'a> {
 
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
+        let _t = crate::times::at("lower: sections");
         let p = self.x.p;
         let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
@@ -3733,6 +3741,7 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        let _t = crate::times::at("lower: rest of an attempt");
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
@@ -7886,6 +7895,7 @@ impl<'a> Lower<'a> {
     }
 
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
+        let _t = crate::times::at("lower: scalar");
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
@@ -8413,6 +8423,7 @@ impl<'a> Lower<'a> {
     }
 
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        let _t = crate::times::at("lower: scalar loads");
         let Fields::Smem {
             data,
             offset,
@@ -10299,6 +10310,7 @@ impl<'a> Lower<'a> {
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let _t = crate::times::at("lower: vector");
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -12734,6 +12746,7 @@ impl<'a> Lower<'a> {
     }
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        let _t = crate::times::at("lower: interpolation");
         let Some(&interp) = self.interps.get(&site) else {
             return Err("the first half of an interpolation");
         };
@@ -13046,6 +13059,7 @@ impl<'a> Lower<'a> {
     }
 
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let _t = crate::times::at("lower: images");
         let Fields::Image {
             data,
             addr,
@@ -13985,6 +13999,7 @@ impl<'a> Lower<'a> {
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let _t = crate::times::at("lower: buffers");
         let Fields::Buffer {
             data,
             addr,
@@ -14560,6 +14575,7 @@ impl<'a> Lower<'a> {
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
+        let _t = crate::times::at("lower: exports");
         let e = *self
             .exports
             .get(&(b, i))
@@ -14886,6 +14902,7 @@ impl<'a> Lower<'a> {
     }
 
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
+        let _t = crate::times::at("lower: exits");
         let offset = self.x.p.blocks[b]
             .insts
             .last()
@@ -15139,6 +15156,7 @@ impl<'a> Lower<'a> {
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
+        let _t = crate::times::at("lower: live edges");
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
@@ -15200,6 +15218,7 @@ impl<'a> Lower<'a> {
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
+        let _t = crate::times::at("lower: joins");
         // What an edge brings to a join of one kind may ask for a join of another (a mask
         // joined with numbers comes as its ballot, which asks for the mask's own join), so
         // rounds until none is left without its edges.

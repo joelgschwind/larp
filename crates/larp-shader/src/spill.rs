@@ -27,6 +27,7 @@ const FIRST: u32 = 16;
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
+        let _t = crate::times::at("IR: user data");
     let _zone = larp_tracy::zone!("shader: build IR");
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
@@ -69,6 +70,7 @@ pub fn is_spilled(native: &NativeProgram) -> bool {
 /// as before) when its offset is not a constant on a dword, or when a dword
 /// it reads and the program uses is in no layout entry.
 pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
+        let _t = crate::times::at("IR: user data");
     let Some(spilled) = spilled(native) else {
         return 0;
     };

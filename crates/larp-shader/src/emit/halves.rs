@@ -132,6 +132,7 @@ impl<'a> Lower<'a> {
     /// and so is every place of a table the program also picks from at run
     /// time: what the program makes of such a view is not halves alone.
     pub(super) fn places_read_as_halves(&self) -> BTreeSet<(u8, u32)> {
+        let _t = crate::times::at("lower: halves");
         let mut halves = BTreeSet::new();
         let mut other = BTreeSet::new();
         let mut picked = HashSet::default();

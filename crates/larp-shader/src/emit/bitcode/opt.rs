@@ -458,6 +458,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let _t = crate::times::at("clean-up: rest");
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -530,6 +531,7 @@ impl Module {
     }
 
     fn dominator_tree(&self) -> Tree {
+        let _t = crate::times::at("clean-up: dominators");
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1055,6 +1057,7 @@ impl Module {
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+        let _t = crate::times::at("clean-up: merge");
         if self.blocks.is_empty() {
             return false;
         }
@@ -1277,6 +1280,7 @@ impl Module {
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
     fn prune(&mut self) -> bool {
+        let _t = crate::times::at("clean-up: prune");
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
@@ -1319,6 +1323,7 @@ impl Module {
     /// trampolines into phi-free targets, and coalescing single-predecessor
     /// unconditional chains (`a: Br(b)` into `a`).
     fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
+        let _t = crate::times::at("clean-up: blocks");
         let n = self.blocks.len();
         if n <= 1 {
             return false;
@@ -1735,6 +1740,7 @@ impl Module {
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        let _t = crate::times::at("clean-up: dead");
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1780,6 +1786,7 @@ impl Module {
     /// `bitcast f32 <-> i32` (or constant float bit patterns / peer candidates)
     /// directly to `f32`, eliminating loop-edge bitcasts.
     fn retype_float_phis(&mut self) -> bool {
+        let _t = crate::times::at("clean-up: float phis");
         let Some(i32t) = self
             .types
             .iter()
@@ -2002,6 +2009,7 @@ impl Module {
 
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
+        let _t = crate::times::at("clean-up: usage");
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);

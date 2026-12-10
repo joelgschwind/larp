@@ -338,6 +338,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 fn translate_container(container: &[u8]) -> Result<HostShader, ShaderError> {
+        let _t = crate::times::at("translate: rest");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
@@ -548,6 +549,7 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+        let _t = crate::times::at("forms: rest");
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
@@ -567,6 +569,7 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            crate::times::form(line!());
             return local.map(|(shader, _)| shader);
         }
     }
@@ -591,6 +594,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
+                crate::times::form(line!());
                 return paired.map(|(shader, _)| shader);
             }
         }
@@ -621,6 +625,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -632,6 +637,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -639,6 +645,7 @@ fn emit_forms(
         for (p, st, io, res) in forms.iter().flatten() {
             let again = emit_program(c, native, p, st, io, res);
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -657,6 +664,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
+                        crate::times::form(line!());
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -668,6 +676,7 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
+                        crate::times::form(line!());
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -685,6 +694,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    crate::times::form(line!());
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -694,6 +704,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        crate::times::form(line!());
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -704,11 +715,13 @@ fn emit_forms(
             for (p, st, io, res) in forms.iter().flatten() {
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    crate::times::form(line!());
                     return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+                crate::times::form(line!());
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -733,6 +746,7 @@ fn emit_forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, native, base, false, first);
             if done(&again) {
+                crate::times::form(line!());
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -848,6 +862,7 @@ fn widen_with(
     initial_wide: Vec<usize>,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+        let _t = crate::times::at("forms: widen");
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -975,6 +990,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+        let _t = crate::times::at("emit program: rest");
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),

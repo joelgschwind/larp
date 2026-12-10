@@ -203,6 +203,7 @@ pub(crate) fn build_on(
     vgprs: u16,
     host_wave32: bool,
 ) -> Result<Program, ShaderError> {
+        let _t = crate::times::at("IR: build");
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -337,6 +338,7 @@ fn unspill(
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
+        let _t = crate::times::at("IR: parked scalars");
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
@@ -915,6 +917,7 @@ fn site_pairs(
 
 /// Rename register reads and writes after changing edges in a reducible graph.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
+        let _t = crate::times::at("IR: rename");
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -1078,6 +1081,7 @@ pub(crate) fn thread_edges(
 /// That one has no mark: the instruction goes, as it did before the marks.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
+        let _t = crate::times::at("forms: without early-outs");
     let which = (0..p.blocks.len())
         .filter_map(|b| Some((b, early_out_continuation(p, b)?)))
         .collect();
@@ -1458,6 +1462,7 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+        let _t = crate::times::at("forms: without skips");
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -2034,6 +2039,7 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
 /// reaches in the loop before the header. The copies run the same
 /// instructions, so behaviour is unchanged.
 fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
+        let _t = crate::times::at("IR: irreducible");
     let limit = 4 * blocks.len() + 64;
     loop {
         let order = reverse_postorder(blocks);
@@ -2154,6 +2160,7 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
 
 /// Registers live into and out of each block.
 fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
+        let _t = crate::times::at("IR: liveness");
     let empty = [0; REGS.div_ceil(64)];
     let mut uses = vec![empty; blocks.len()];
     let mut defs = vec![empty; blocks.len()];
@@ -2197,6 +2204,7 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 /// Phis are placed for every live register at every join; those whose
 /// arguments are all one value (or the phi itself) are replaced by it.
 fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
+        let _t = crate::times::at("IR: trivial phis");
     let mut replaced: Vec<Value> = (0..values).map(Value).collect();
     let find = |replaced: &[Value], mut v: Value| {
         while replaced[v.0 as usize] != v {

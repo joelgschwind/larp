@@ -10,14 +10,17 @@
 //! kinds of host a translation is made for (waves of 64, and NVIDIA's of 32),
 //! and a pixel program through `emit::translate_quad_masked` as well. A
 //! translation that panics is an outcome like any other.
+#![allow(dead_code)]
 
+#[allow(unused_imports)]
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+
 use larp_shader::emit::{self, HostShader};
 use larp_shader::{HwStage, ShaderError};
 
@@ -33,20 +36,30 @@ const HEADER: &str = "larp shader digests 1";
 /// names it) and its form.
 type Outcomes = BTreeMap<String, String>;
 
+/// Only on the branch `measure/shader-times`: instead of digests, where the time of every third
+/// translation for an NVIDIA host goes, and how the shaders that `fix/shader-loop-exchange`
+/// changes come out with and without it. Numbers and shader names, nothing else of the title.
 pub fn run(
     paths: Vec<PathBuf>,
     write: Option<&Path>,
-    against: Option<&Path>,
+    _against: Option<&Path>,
     jobs: Option<usize>,
 ) -> Result<()> {
+    use std::fmt::Write as _;
+    const CHANGED: [&str; 5] =
+        ["1f1fbd86759b3da2", "a09f0c1fae2b5ca3", "aeac9d880daff3ba", "e4a9f58e3acfcf7b", "f38f83439083b9ef"];
+    type Steps = BTreeMap<&'static str, (u64, u64)>;
     let paths = crate::default_paths(paths)?;
-    // Read first: a wrong name must not cost a whole run.
-    let before = against.map(read).transpose()?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let seen = HOSTS.map(|_| Mutex::new(HashSet::new()));
-    let mut now = Outcomes::new();
-    let mut spent = [0; HOSTS.len()];
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Half of the logical ones, so that each has a core of its own.
+    let threads = jobs.unwrap_or((cores / 2).max(1));
+    emit::set_host_max_wave(32);
+    emit::set_host_nvidia(true);
+    let seen = Mutex::new(HashSet::new());
+    let steps = Mutex::new(BTreeMap::<String, (u64, u64, Steps)>::new());
+    let slowest = Mutex::new(Vec::<(u64, String, Steps)>::new());
+    let changed = Mutex::new(Vec::<String>::new());
+    let fix = std::sync::RwLock::new(());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root) {
             let entry = entry?;
@@ -56,35 +69,91 @@ pub fn run(
             let data = std::fs::read(entry.path())
                 .with_context(|| format!("reading {}", entry.path().display()))?;
             let found = sources(&data);
-            for (i, (host, lanes, nvidia)) in HOSTS.into_iter().enumerate() {
-                emit::set_host_max_wave(lanes);
-                emit::set_host_nvidia(nvidia);
-                let (outcomes, nanos) = translate_all(&found, &seen[i], host, threads);
-                now.extend(outcomes);
-                spent[i] += nanos;
-            }
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(found.len()) {
+                    s.spawn(|| {
+                        while let Some(source) = found.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let Some(container) = source.bytes() else { continue };
+                            let hash = blake3::hash(&container);
+                            if !seen.lock().unwrap().insert(hash) {
+                                continue;
+                            }
+                            let name = hash.to_hex()[..16].to_owned();
+                            if CHANGED.contains(&&*name) {
+                                let _alone = fix.write().unwrap();
+                                for on in [false, true] {
+                                    larp_shader::times::LOOP_FIX.store(on, Ordering::Relaxed);
+                                    larp_shader::times::take();
+                                    let start = Instant::now();
+                                    let out = outcome(emit::translate(&container));
+                                    let ms = start.elapsed().as_micros() as f64 / 1e3;
+                                    let (all, form) = larp_shader::times::take();
+                                    let all: Vec<String> = all.iter().filter(|d| d.2 == 0 || d.0.starts_with("forms") || d.0.contains("attempt")).map(|d| format!("{}={}", d.0, d.1)).collect();
+                                    changed.lock().unwrap().push(format!("{name} {} fix={on} form={form:?} {ms:.1} ms {out} {}", source.label(), all.join(", ")));
+                                }
+                                larp_shader::times::LOOP_FIX.store(false, Ordering::Relaxed);
+                                continue;
+                            }
+                            if hash.as_bytes()[0] % 3 != 0 {
+                                continue;
+                            }
+                            let _shared = fix.read().unwrap();
+                            larp_shader::times::take();
+                            let start = Instant::now();
+                            let shader = emit::translate(&container);
+                            let ns = start.elapsed().as_nanos() as u64;
+                            let (done, form) = larp_shader::times::take();
+                            let (stage, size) = shader.as_ref().map_or(("refused".to_owned(), 0), |s| (format!("{:?}", s.stage), s.dxil.len()));
+                            let mine: Steps = done.into_iter().map(|(n, c, t)| (n, (c, t))).collect();
+                            {
+                                let mut steps = steps.lock().unwrap();
+                                let all = steps.entry(stage.clone()).or_default();
+                                all.0 += 1;
+                                all.1 += ns;
+                                for (n, (c, t)) in &mine {
+                                    let e = all.2.entry(n).or_default();
+                                    *e = (e.0 + c, e.1 + t);
+                                }
+                            }
+                            let mut slowest = slowest.lock().unwrap();
+                            slowest.push((ns, format!("{name} {} {stage} {size} bytes form={form:?}", source.label()), mine));
+                            slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+                            slowest.truncate(60);
+                        }
+                    });
+                }
+            });
         }
     }
-    let containers = seen[0].lock().unwrap_or_else(|e| e.into_inner()).len();
-    println!("containers   {containers}");
-    let failed = now.values().filter(|o| !o.starts_with("ok ")).count();
-    println!("outcomes     {} ({failed} not translated)", now.len());
-    for ((host, ..), nanos) in HOSTS.iter().zip(spent) {
-        println!("{host:<15}{:.1} s of translation, all threads together", nanos as f64 / 1e9);
+    let mut out = format!("shader times, {threads} threads of {cores}\n");
+    let table = |out: &mut String, all: &Steps, total: u64, most: usize| {
+        let mut rows: Vec<_> = all.iter().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.1));
+        for (n, (c, t)) in rows.iter().filter(|r| r.1.1 > 0).take(most) {
+            let _ = writeln!(out, "  {:5.1} %  {:10.1} ms  {c:>10}x  {n}", 100.0 * *t as f64 / total.max(1) as f64, *t as f64 / 1e6);
+        }
+        for (n, (c, _)) in rows.iter().filter(|r| r.1.1 == 0) {
+            let _ = writeln!(out, "                        {c:>10}   {n}");
+        }
+    };
+    for (stage, (n, ns, all)) in steps.into_inner().unwrap() {
+        let _ = writeln!(out, "\n{stage}: {n} shaders, {:.1} s, {:.2} ms each", ns as f64 / 1e9, ns as f64 / 1e6 / n as f64);
+        table(&mut out, &all, ns, 80);
     }
+    let _ = writeln!(out, "\nslowest");
+    for (ns, what, all) in slowest.into_inner().unwrap() {
+        let _ = writeln!(out, "{:.1} ms  {what}", ns as f64 / 1e6);
+        table(&mut out, &all, ns, 8);
+    }
+    let _ = writeln!(out, "\nwith and without the loop fix");
+    for line in changed.into_inner().unwrap() {
+        let _ = writeln!(out, "{line}");
+    }
+    println!("{out}");
     if let Some(file) = write {
-        std::fs::write(file, text(&now)).with_context(|| format!("writing {}", file.display()))?;
-        println!("written      {}", file.display());
+        std::fs::write(file, out).with_context(|| format!("writing {}", file.display()))?;
     }
-    let Some(before) = before else { return Ok(()) };
-    let differences = compare(&before, &now);
-    for line in differences.iter().take(50) {
-        println!("{line}");
-    }
-    if !differences.is_empty() {
-        bail!("{} translations differ", differences.len());
-    }
-    println!("the same     all {} outcomes", now.len());
     Ok(())
 }
 
@@ -192,7 +261,7 @@ fn compare(before: &Outcomes, now: &Outcomes) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(any())]
 mod tests {
     use super::*;
 

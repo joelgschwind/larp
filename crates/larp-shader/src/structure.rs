@@ -727,6 +727,7 @@ impl Structured {
 /// live lane. The quad reads (`ds_swizzle` and DPP quad permutations, derivatives) after
 /// it take those lanes' values.
 pub fn live_quad_sources(program: &Program) -> HashSet<Value> {
+        let _t = crate::times::at("structure: live quads");
     let mut sources = HashSet::default();
     for inst in program.blocks.iter().flat_map(|b| &b.insts) {
         if inst.name().starts_with("s_wqm_b") {
@@ -762,6 +763,7 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+        let _t = crate::times::at("structure: rest");
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
@@ -778,6 +780,8 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
+            crate::times::count("structure: nodes", l.b.nodes.len());
+            crate::times::count("structure: variables", l.b.atoms.len());
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
@@ -943,6 +947,7 @@ impl<'a> Lanes<'a> {
     /// Lane masks, branch conditions and forward-edge knowledge, block by
     /// block in reverse postorder; returns EXEC at each instruction reading it.
     fn masks_in_order(&mut self) -> Vec<Vec<Option<Bool>>> {
+        let _t = crate::times::at("structure: masks");
         let p = self.p;
         let input = |reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
         if let Some(lo) = input(Reg::S(EXEC)) {
@@ -1023,6 +1028,7 @@ impl<'a> Lanes<'a> {
     /// Joins whose constant fails on some edge, and joins that need another
     /// pass because a later edge turned out to derive from EXEC or VALU.
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
+        let _t = crate::times::at("structure: check joins");
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
         let mut seen_derived = HashSet::default();
@@ -1082,6 +1088,7 @@ impl<'a> Lanes<'a> {
         execs: &[Vec<Option<Bool>>],
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
+        let _t = crate::times::at("structure: finish");
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity_and_hasher(phi_joins.len(), Default::default());
         // (per joined mask: its block, and what each edge brings where the edge is taken;
@@ -1789,6 +1796,7 @@ impl<'a> Lanes<'a> {
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
+        let _t = crate::times::at("structure: paths");
         let n = self.p.blocks.len();
         let mut cond = vec![Bool::FALSE; n];
         let mut changed_at = vec![0u32; n];
