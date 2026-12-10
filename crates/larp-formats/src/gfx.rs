@@ -18,6 +18,12 @@ const DEFINE_BUTTON_2: u16 = 34;
 const PLACE_OBJECT_2: u16 = 26;
 const REMOVE_OBJECT_2: u16 = 28;
 const DEFINE_SHAPE_3: u16 = 32;
+/// The tags whose body starts with the id of the character they define:
+/// shapes, bitmaps, buttons, fonts, texts, sounds, sprites, morph shapes,
+/// video and binary data. They all share one range of ids.
+const DEFINES_CHARACTER: [u16; 24] = [
+    2, 6, 7, 10, 11, 14, 20, 21, 22, 32, 33, 34, 35, 36, 37, 39, 46, 48, 60, 75, 83, 84, 87, 90,
+];
 const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
@@ -420,7 +426,7 @@ impl<'a> Movie<'a> {
         let defined = self
             .tags
             .iter()
-            .filter(|tag| matches!(tag.code, DEFINE_SHAPE_3 | DEFINE_SPRITE | DEFINE_BUTTON | DEFINE_BUTTON_2))
+            .filter(|tag| DEFINES_CHARACTER.contains(&tag.code))
             .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0));
         let named = self.classes()?.into_iter().map(|(id, _)| id);
         Some(defined.chain(named).max().unwrap_or(0))
@@ -718,9 +724,10 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
-        PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, Tag, names_movie, shape, tags,
+        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, DO_ABC, Depth, END, EXPORT_ASSETS, Edge,
+        Movie, PLACE_NAMES_CHARACTER, PLACE_OBJECT_2, PLACE_OBJECT_3, Placement, Point,
+        REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody, Sprite, SpriteCopy, Tag, names_movie,
+        shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -1171,5 +1178,40 @@ mod tests {
         // DEFINE_SPRITE with only the 2-byte id and no 2-byte frame count.
         let truncated_sprite = movie(&[tag(DEFINE_SPRITE, &[1, 0]), tag(END, &[])]);
         assert!(Movie::parse(&truncated_sprite).unwrap().sprites().is_none());
+    }
+
+    /// The copies get ids of their own past every character of the movie, a
+    /// text field (tag 37) included, and the sprite places the copied shape.
+    #[test]
+    fn a_copied_sprite_takes_ids_no_character_has() {
+        let sprite = |id: u16, shape: u16| {
+            let place = [&[PLACE_NAMES_CHARACTER, 1, 0][..], &shape.to_le_bytes()].concat();
+            let own = [tag(PLACE_OBJECT_2, &place), tag(SHOW_FRAME, &[]), tag(END, &[])].concat();
+            tag(DEFINE_SPRITE, &[&id.to_le_bytes()[..], &[1, 0], &own].concat())
+        };
+        let from = movie(&[tag(DEFINE_SHAPE_3, &[3, 0, 0xAB]), sprite(4, 3), tag(END, &[])]);
+        let from = Movie::parse(&from).unwrap();
+        let text = tag(37, &[40, 0, 0xCD]);
+        let into = movie(&[tag(DEFINE_SHAPE_3, &[7, 0]), text.clone(), tag(SHOW_FRAME, &[]), tag(END, &[])]);
+        let into = Movie::parse(&into).unwrap();
+        let copy = SpriteCopy { from: &from, sprite: 4, class: b"a.Icon".to_vec() };
+
+        let made = into.with_sprite_copies(&[copy], &[1, 2]).unwrap();
+        let table = [&[1, 0, 42, 0][..], b"a.Icon\0"].concat();
+        let expected = movie(&[
+            tag(DEFINE_SHAPE_3, &[7, 0]),
+            text,
+            tag(DEFINE_SHAPE_3, &[41, 0, 0xAB]),
+            sprite(42, 41),
+            tag(EXPORT_ASSETS, &table),
+            tag(DO_ABC, &[1, 2]),
+            tag(SYMBOL_CLASS, &table),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        assert_eq!(made, expected);
+
+        let missing = SpriteCopy { from: &from, sprite: 5, class: b"a.Icon".to_vec() };
+        assert_eq!(into.with_sprite_copies(&[missing], &[]), None);
     }
 }

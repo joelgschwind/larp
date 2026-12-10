@@ -1,5 +1,5 @@
 //! Detile/tile timing through the public API only, so the same file builds
-//! against `main` and against #1716. Each case is timed `REPEATS` times and
+//! against older revisions for a comparison. Each case is timed `REPEATS` times and
 //! reported as median (p10-p90) per pass; a pass is `iters` copies of every
 //! selected mip.
 //!

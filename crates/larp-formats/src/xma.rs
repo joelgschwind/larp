@@ -63,21 +63,9 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
-/// Metadata returned by [`read_frame_into`].
-#[derive(Debug, Clone, Copy)]
-pub struct FrameMeta {
-    pub bits: usize,
-    /// Bit offset in the buffer where it starts, and where the next frame
-    /// starts (`None` when the buffer has no further frame).
-    pub start: usize,
-    pub next: Option<usize>,
-}
-
-/// One frame's bits gathered out of its packets.
-#[derive(Debug, Clone)]
+/// A frame found by [`read_frame_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
-    /// The frame from its length field on, MSB first.
-    pub data: Vec<u8>,
     pub bits: usize,
     /// Bit offset in the buffer where it starts, and where the next frame
     /// starts (`None` when the buffer has no further frame).
@@ -128,30 +116,12 @@ impl Cursor<'_> {
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
-    /// A payload byte, MSB first. At a packet edge the individual bits
-    /// may be separated by a header and other streams' packets.
-    #[cfg(test)]
-    fn byte(&mut self) -> Option<u8> {
-        let in_packet = self.pos % PACKET_BITS;
-        if in_packet == 0 || in_packet > PACKET_BITS - 8 {
-            return self.bits(8).map(|v| v as u8);
-        }
-        let at = self.pos / 8;
-        let shift = self.pos % 8;
-        let first = *self.data.get(at)?;
-        let byte = if shift == 0 {
-            first
-        } else {
-            (first << shift) | (self.data.get(at + 1)? >> (8 - shift))
-        };
-        self.pos += 8;
-        Some(byte)
-    }
 }
 
-/// Reads the frame starting at bit `start` into `out` (cleared and reused),
-/// returning its length and next-frame offset.
-pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+/// Gathers the frame that starts at bit `start` (inside a packet's payload) of
+/// `data`, a buffer of whole packets of one stream, out of its packets into
+/// `out` (cleared and reused): from its length field on, MSB first.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<Frame> {
     out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
@@ -196,22 +166,7 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
     if tail != 0 {
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
-    let end = cursor.pos;
-    let next = next_frame(data, start, end);
-    Some(FrameMeta { bits, start, next })
-}
-
-/// Reads the frame starting at bit `start` (a frame start inside a packet's
-/// payload) of `data`, a buffer of whole packets of one stream.
-pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
-    let mut out = Vec::new();
-    let meta = read_frame_into(data, start, &mut out)?;
-    Some(Frame {
-        data: out,
-        bits: meta.bits,
-        start: meta.start,
-        next: meta.next,
-    })
+    Some(Frame { bits, start, next: next_frame(data, start, cursor.pos) })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -490,67 +445,22 @@ fn log2(v: usize) -> u32 {
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
 /// n/2-point complex FFT.
 ///
-/// The rotations come from [`Rotations`], built once per subframe size, so
-/// a subframe costs no sines or cosines and no allocation.
+/// `n` is a subframe's length; the rotations come from [`Rotations`], built
+/// once for each, so a subframe costs no sines or cosines and no allocation.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
-    let n = input.len();
-    if n < 2 {
-        return;
-    }
-    let m = n / 2;
-    let built;
-    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
-        Some(r) if r.pre_re.len() == m => r,
-        _ => {
-            built = Rotations::new(n);
-            &built
-        }
-    };
-    match m {
-        64 => {
-            let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        128 => {
-            let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        256 => {
-            let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        _ => imdct_half_heap(input, out, scale, rotations, m),
+    // A scratch of each size's own, so that each gets code for its length.
+    match input.len() {
+        128 => imdct_half_of::<64>(input, out, scale, &rotations()[0]),
+        256 => imdct_half_of::<128>(input, out, scale, &rotations()[1]),
+        512 => imdct_half_of::<256>(input, out, scale, &rotations()[2]),
+        n => unreachable!("a subframe of {n} samples"),
     }
 }
 
-#[cold]
-#[inline(never)]
-fn imdct_half_heap(
-    input: &[f32],
-    out: &mut [f32],
-    scale: f32,
-    rotations: &Rotations,
-    m: usize,
-) {
-    let mut re = vec![0f64; m];
-    let mut im = vec![0f64; m];
-    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-}
-
-#[inline(always)]
-fn imdct_half_inner(
-    input: &[f32],
-    out: &mut [f32],
-    scale: f32,
-    rotations: &Rotations,
-    re: &mut [f64],
-    im: &mut [f64],
-) {
-    let m = re.len();
-    let n = m * 2;
-    let input = &input[..n];
-    let out = &mut out[..n];
-    let im = &mut im[..m];
+/// [`imdct_half`] of `2 * M` coefficients.
+fn imdct_half_of<const M: usize>(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations) {
+    let (mut re, mut im) = ([0f64; M], [0f64; M]);
+    let input = &input[..2 * M];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
     let pre = rotations
@@ -568,53 +478,42 @@ fn imdct_half_inner(
         re[to] = a * c - b * s;
         im[to] = a * s + b * c;
     }
-    rotations.butterflies(re, im);
-    if m.is_multiple_of(2) {
-        let half = m / 2;
-        let (out_lo, out_hi) = out.split_at_mut(m);
-        let (re0, re1) = re.split_at(half);
-        let (im0, im1) = im.split_at(half);
-        let (pr0, pr1) = rotations.post_re[..m].split_at(half);
-        let (pi0, pi1) = rotations.post_im[..m].split_at(half);
-        for ((((lo, hi), (&re_k, &im_k)), &c), &s) in out_lo
-            .chunks_exact_mut(2)
-            .zip(out_hi.chunks_exact_mut(2).rev())
-            .zip(re0.iter().zip(im0))
-            .zip(pr0)
-            .zip(pi0)
-        {
-            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
-            // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
-            hi[1] = (wr as f32) * scale;
-            lo[0] = -(wi as f32) * scale;
-        }
-        for ((((hi, lo), (&re_k, &im_k)), &c), &s) in out_hi
-            .chunks_exact_mut(2)
-            .zip(out_lo.chunks_exact_mut(2).rev())
-            .zip(re1.iter().zip(im1))
-            .zip(pr1)
-            .zip(pi1)
-        {
-            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
-            lo[1] = (wr as f32) * scale;
-            hi[0] = -(wi as f32) * scale;
-        }
-    } else {
-        let post = rotations.post_re.iter().zip(&rotations.post_im);
-        for (k, ((&re_k, &im_k), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
-            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
-            out[n - 1 - 2 * k] = (wr as f32) * scale;
-            out[2 * k] = -(wi as f32) * scale;
-        }
+    rotations.butterflies(&mut re, &mut im);
+    // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j]. The points
+    // fill the output's pairs from both ends at once.
+    let (out_lo, out_hi) = out[..2 * M].split_at_mut(M);
+    let (re0, re1) = re.split_at(M / 2);
+    let (im0, im1) = im.split_at(M / 2);
+    let (pr0, pr1) = rotations.post_re[..M].split_at(M / 2);
+    let (pi0, pi1) = rotations.post_im[..M].split_at(M / 2);
+    for ((((lo, hi), (&re_k, &im_k)), &c), &s) in out_lo
+        .chunks_exact_mut(2)
+        .zip(out_hi.chunks_exact_mut(2).rev())
+        .zip(re0.iter().zip(im0))
+        .zip(pr0)
+        .zip(pi0)
+    {
+        let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+        hi[1] = (wr as f32) * scale;
+        lo[0] = -(wi as f32) * scale;
+    }
+    for ((((hi, lo), (&re_k, &im_k)), &c), &s) in out_hi
+        .chunks_exact_mut(2)
+        .zip(out_lo.chunks_exact_mut(2).rev())
+        .zip(re1.iter().zip(im1))
+        .zip(pr1)
+        .zip(pi1)
+    {
+        let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+        lo[1] = (wr as f32) * scale;
+        hi[0] = -(wi as f32) * scale;
     }
 }
 
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
 /// the coefficients: the pre-rotation `exp(-iπk/n)` and post-rotation
 /// `exp(-iπ(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
-/// order and its butterfly rotations. Each value is computed with the same
-/// expression (for the butterflies the same running product) the transform
-/// used to work out on every call, so it gives the same bits.
+/// order and its butterfly rotations (a running product per stage).
 struct Rotations {
     pre_re: Vec<f64>,
     pre_im: Vec<f64>,
@@ -658,8 +557,8 @@ impl Rotations {
                 reversed.swap(i, j);
             }
         }
-        let mut twiddle_re = Vec::with_capacity(m.saturating_sub(1));
-        let mut twiddle_im = Vec::with_capacity(m.saturating_sub(1));
+        let mut twiddle_re = Vec::with_capacity(m - 1);
+        let mut twiddle_im = Vec::with_capacity(m - 1);
         let mut len = 2;
         while len <= m {
             let (ws, wc) = (-2.0 * std::f64::consts::PI / len as f64).sin_cos();
@@ -685,11 +584,7 @@ impl Rotations {
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
-        let m = re.len().min(im.len());
-        if m < 2 {
-            return;
-        }
-        let re = &mut re[..m];
+        let m = re.len();
         let im = &mut im[..m];
         // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
         for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
@@ -700,27 +595,24 @@ impl Rotations {
             ic[0] = ai + bi;
             ic[1] = ai - bi;
         }
-        let mut len = 4;
-        if len <= m {
-            // Stage len = 4 (half = 2): two butterflies per block.
-            let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
-            let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
-            for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-                let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
-                let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
-                let (ar0, ai0) = (rc[0], ic[0]);
-                let (ar1, ai1) = (rc[1], ic[1]);
-                rc[0] = ar0 + tr0;
-                ic[0] = ai0 + ti0;
-                rc[2] = ar0 - tr0;
-                ic[2] = ai0 - ti0;
-                rc[1] = ar1 + tr1;
-                ic[1] = ai1 + ti1;
-                rc[3] = ar1 - tr1;
-                ic[3] = ai1 - ti1;
-            }
-            len = 8;
+        // Stage len = 4 (half = 2): two butterflies per block.
+        let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
+        let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
+        for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+            let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
+            let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
+            let (ar0, ai0) = (rc[0], ic[0]);
+            let (ar1, ai1) = (rc[1], ic[1]);
+            rc[0] = ar0 + tr0;
+            ic[0] = ai0 + ti0;
+            rc[2] = ar0 - tr0;
+            ic[2] = ai0 - ti0;
+            rc[1] = ar1 + tr1;
+            ic[1] = ai1 + ti1;
+            rc[3] = ar1 - tr1;
+            ic[3] = ai1 - ti1;
         }
+        let mut len = 8;
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -974,20 +866,7 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        out.reserve(FRAME_SAMPLES * self.channels);
-        if self.channels == 2 {
-            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES]
-                .iter()
-                .zip(&self.ch[1].out[..FRAME_SAMPLES])
-            {
-                out.push(to_i16(l));
-                out.push(to_i16(r));
-            }
-        } else {
-            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
-                out.push(to_i16(s));
-            }
-        }
+        self.interleave(FRAME_SAMPLES, out);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -1035,12 +914,25 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        self.interleave(FRAME_SAMPLES / 2, out);
+        self.reset();
+    }
+
+    /// Appends each channel's first `len` samples of output, interleaved.
+    fn interleave(&self, len: usize, out: &mut Vec<i16>) {
+        let from = out.len();
+        out.resize(from + len * self.channels, 0);
+        let out = &mut out[from..];
+        let [left, right] = &self.ch;
+        if self.channels == 2 {
+            for (out, (&l, &r)) in out.as_chunks_mut().0.iter_mut().zip(left.out.iter().zip(&right.out)) {
+                *out = [to_i16(l), to_i16(r)];
+            }
+        } else {
+            for (out, &v) in out.iter_mut().zip(&left.out) {
+                *out = to_i16(v);
             }
         }
-        self.reset();
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -1542,13 +1434,44 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+/// To the nearest sample, halves away from zero, as [`f32::round`] does: that
+/// is a library call per sample on CPUs the build has to allow for. The
+/// largest value below a half, unlike a half, carries no smaller fraction up.
+#[inline]
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    let v = (v * 32768.0).clamp(-32768.0, 32767.0);
+    (v + 0.5f32.next_down().copysign(v)) as i32 as i16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame with its bits, as [`read_frame_into`] gathers them.
+    struct Gathered {
+        data: Vec<u8>,
+        bits: usize,
+        start: usize,
+        next: Option<usize>,
+    }
+
+    fn read_frame(data: &[u8], start: usize) -> Option<Gathered> {
+        let mut out = Vec::new();
+        let Frame { bits, start, next } = read_frame_into(data, start, &mut out)?;
+        Some(Gathered { data: out, bits, start, next })
+    }
+
+    /// [`to_i16`] against [`f32::round`], around every half and every 1021st
+    /// of all floats.
+    #[test]
+    fn samples_round_to_the_nearest() {
+        let expected = |v: f32| (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+        let halves = (-70_000..70_000).map(|k| k as f32 / 2.0 / 32768.0);
+        let near = halves.flat_map(|v| [v.next_down(), v, v.next_up()]);
+        for v in near.chain((0..=u32::MAX).step_by(1021).map(f32::from_bits)) {
+            assert_eq!(to_i16(v), expected(v), "{v:e}");
+        }
+    }
 
     /// A decoder resumed from another's carry goes on as that one would:
     /// the same overlap and block lengths, so the same tail; other channel
@@ -1723,12 +1646,11 @@ mod tests {
             .collect()
     }
 
-    /// The tables change nothing: every subframe size (and sizes the decoder
-    /// never uses, which build their tables on the spot) gives the bits the
+    /// The tables change nothing: every subframe size gives the bits the
     /// untabled transform gives.
     #[test]
     fn tabled_imdct_gives_the_same_bits() {
-        for n in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+        for n in [128usize, 256, 512] {
             for seed in 0..16 {
                 let input = noise(n, seed * 7919 + n as u64);
                 let scale = 2.0 / n as f32 / 32768.0;
@@ -1741,8 +1663,6 @@ mod tests {
                 assert_eq!(tabled, untabled, "n {n}, seed {seed}");
             }
         }
-        let mut out = [0f32; 0];
-        imdct_half(&[], &mut out, 1.0);
     }
 
     /// The cached tables are the ones the sizes ask for.
@@ -2154,18 +2074,18 @@ mod tests {
     }
 
     #[test]
-    fn payload_bytes_match_bit_reads_at_packet_edges() {
+    fn bits_read_at_once_match_single_bits_at_packet_edges() {
         let mut data: Vec<u8> = (0..3 * PACKET_BYTES).map(|i| (i * 37 + 11) as u8).collect();
         data[..4].copy_from_slice(&1u32.to_be_bytes()); // packet 1 belongs to another stream
         data[PACKET_BYTES..2 * PACKET_BYTES].fill(0xee);
         for edge in [HEADER_BITS + 8, PACKET_BITS, 3 * PACKET_BITS] {
             for pos in edge - 8..=edge {
-                let mut bytes = Cursor { data: &data, pos };
-                let mut bits = Cursor { data: &data, pos };
-                let expected = bits.bits(8).map(|v| v as u8);
-                assert_eq!(bytes.byte(), expected, "bit {pos}");
+                let mut at_once = Cursor { data: &data, pos };
+                let mut single = Cursor { data: &data, pos };
+                let expected = (0..8).try_fold(0, |v, _| Some(v << 1 | single.bit()?));
+                assert_eq!(at_once.bits(8), expected, "bit {pos}");
                 if expected.is_some() {
-                    assert_eq!(bytes.pos, bits.pos);
+                    assert_eq!(at_once.pos, single.pos);
                 }
             }
         }
