@@ -31,7 +31,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-use larp_formats::bcpack::{self, Tables};
+use larp_formats::bcpack;
 use larp_gpu::mips::Destination;
 
 mod destinations;
@@ -1250,7 +1250,6 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
@@ -1260,7 +1259,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if store::check() {
             let mut decoded = vec![0; size];
             let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                .and_then(|source| unpack(request, bc, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -1277,7 +1276,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = unpack(request, bc, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1322,15 +1321,15 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
     Ok(source)
 }
 
-/// The last stage into `out` (the destination's size): BCPack with
-/// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+/// The last stage into `out` (the destination's size): BCPack for a `bc`
+/// that is not 0, else zlib. Returns the bytes it produced.
+fn unpack(request: &Request, bc: u8, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if bc == 0 {
+        return inflate(source, out).map_err(|hr| fail(request, hr, "zlib"));
     }
+    stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out))
+        .map(|()| out.len())
+        .map_err(|e| fail(request, INVALID_DATA, &e.to_string()))
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1383,29 +1382,6 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
-}
-
-/// The BCPack format's constant tables, parsed once for the process. If
-/// they do not parse every BCPack request fails: one warning, then debug.
-fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    match TABLES.get_or_init(load_bcpack_tables) {
-        Ok(tables) => Ok(tables),
-        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why}");
-            Err(E_NOTIMPL)
-        }
-        Err(_) => {
-            tracing::trace!("dstorage: BCPack request failed: no tables");
-            Err(E_NOTIMPL)
-        }
-    }
-}
-
-/// The tables larp ships with.
-fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
